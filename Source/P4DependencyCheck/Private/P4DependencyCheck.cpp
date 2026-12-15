@@ -4,6 +4,7 @@
 #include "Brushes/SlateRoundedBoxBrush.h"
 #include "ContentBrowserMenuContexts.h"
 #include "ContentBrowserModule.h"
+#include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "FileHelpers.h"
 #include "Framework/Application/SlateApplication.h"
@@ -13,13 +14,12 @@
 #include "ISourceControlModule.h"
 #include "ISourceControlProvider.h"
 #include "Interfaces/IPluginManager.h"
-#include "Dom/JsonObject.h"
-#include "Serialization/JsonReader.h"
-#include "Serialization/JsonSerializer.h"
-#include "Serialization/JsonWriter.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "Styling/AppStyle.h"
 #include "Styling/StyleColors.h"
 #include "Subsystems/AssetEditorSubsystem.h"
@@ -38,7 +38,6 @@
 #include "Widgets/Layout/SSeparator.h"
 #include "Widgets/Layout/SSpacer.h"
 #include "Widgets/Layout/SSplitter.h"
-#include "Widgets/Layout/SWrapBox.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Views/SHeaderRow.h"
@@ -54,113 +53,72 @@ static FText Label(const FString& S) { return FText::FromString(S); }
 static IAssetRegistry& Registry() { return FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get(); }
 
 // -----------------------------------------------------------------------------
-// Visual Style Tokens (Harmonized with UE5 Starship Dark Theme)
+// Minimalist Editor-Native Style Tokens (Apple HIG × UE5 Default Theme)
 // -----------------------------------------------------------------------------
-enum class EBadgeTone : uint8
+enum class EStatusTone : uint8
 {
-    Neutral,
-    Success,
-    Info,
-    Warning,
-    Dirty,
-    Redirect,
-    Danger,
-    Root
+    Ok,
+    Attention,
+    Error
 };
 
-struct FStatusTag
+struct FThemeBrushes
 {
-    FString Text;
-    EBadgeTone Tone = EBadgeTone::Neutral;
-};
+    FSlateRoundedBoxBrush SurfaceContainer;
+    FSlateRoundedBoxBrush SegmentedTrack;
+    FSlateRoundedBoxBrush SegmentedActive;
+    FSlateRoundedBoxBrush SegmentedIdle;
+    FSlateRoundedBoxBrush SubtleTag;
+    FSlateRoundedBoxBrush HairlineBanner;
+    FSlateRoundedBoxBrush StatusDot;
 
-struct FPalette
-{
-    FSlateRoundedBoxBrush HeaderCard;
-    FSlateRoundedBoxBrush SurfaceCard;
-    FSlateRoundedBoxBrush RecessedCard;
-    FSlateRoundedBoxBrush ErrorBanner;
-    FSlateRoundedBoxBrush BusyBanner;
-    FSlateRoundedBoxBrush FilterActive;
-    FSlateRoundedBoxBrush FilterIdle;
-    FSlateRoundedBoxBrush ChainStepCard;
-
-    FSlateRoundedBoxBrush BadgeNeutral;
-    FSlateRoundedBoxBrush BadgeSuccess;
-    FSlateRoundedBoxBrush BadgeInfo;
-    FSlateRoundedBoxBrush BadgeWarning;
-    FSlateRoundedBoxBrush BadgeDirty;
-    FSlateRoundedBoxBrush BadgeRedirect;
-    FSlateRoundedBoxBrush BadgeDanger;
-    FSlateRoundedBoxBrush BadgeRoot;
-
-    FPalette()
-        : HeaderCard(FLinearColor(0.025f, 0.028f, 0.036f, 1.0f), 6.0f, FLinearColor(0.08f, 0.09f, 0.12f, 1.0f), 1.0f)
-        , SurfaceCard(FLinearColor(0.020f, 0.022f, 0.028f, 1.0f), 6.0f, FLinearColor(0.065f, 0.072f, 0.092f, 1.0f), 1.0f)
-        , RecessedCard(FLinearColor(0.012f, 0.013f, 0.017f, 1.0f), 6.0f, FLinearColor(0.055f, 0.062f, 0.080f, 1.0f), 1.0f)
-        , ErrorBanner(FLinearColor(0.14f, 0.025f, 0.032f, 1.0f), 5.0f, FLinearColor(0.55f, 0.12f, 0.15f, 1.0f), 1.0f)
-        , BusyBanner(FLinearColor(0.018f, 0.048f, 0.082f, 1.0f), 5.0f, FLinearColor(0.09f, 0.28f, 0.50f, 1.0f), 1.0f)
-        , FilterActive(FLinearColor(0.045f, 0.14f, 0.27f, 1.0f), 4.0f, FLinearColor(0.16f, 0.46f, 0.85f, 1.0f), 1.0f)
-        , FilterIdle(FLinearColor(0.028f, 0.032f, 0.040f, 1.0f), 4.0f, FLinearColor(0.065f, 0.072f, 0.090f, 1.0f), 1.0f)
-        , ChainStepCard(FLinearColor(0.024f, 0.027f, 0.035f, 1.0f), 4.0f, FLinearColor(0.065f, 0.072f, 0.092f, 1.0f), 1.0f)
-        , BadgeNeutral(FLinearColor(0.040f, 0.044f, 0.055f, 1.0f), 3.5f, FLinearColor(0.11f, 0.12f, 0.15f, 1.0f), 1.0f)
-        , BadgeSuccess(FLinearColor(0.016f, 0.085f, 0.048f, 1.0f), 3.5f, FLinearColor(0.08f, 0.34f, 0.19f, 1.0f), 1.0f)
-        , BadgeInfo(FLinearColor(0.015f, 0.075f, 0.125f, 1.0f), 3.5f, FLinearColor(0.08f, 0.33f, 0.55f, 1.0f), 1.0f)
-        , BadgeWarning(FLinearColor(0.125f, 0.068f, 0.012f, 1.0f), 3.5f, FLinearColor(0.50f, 0.27f, 0.04f, 1.0f), 1.0f)
-        , BadgeDirty(FLinearColor(0.145f, 0.050f, 0.014f, 1.0f), 3.5f, FLinearColor(0.58f, 0.21f, 0.05f, 1.0f), 1.0f)
-        , BadgeRedirect(FLinearColor(0.082f, 0.028f, 0.140f, 1.0f), 3.5f, FLinearColor(0.36f, 0.14f, 0.60f, 1.0f), 1.0f)
-        , BadgeDanger(FLinearColor(0.150f, 0.024f, 0.032f, 1.0f), 3.5f, FLinearColor(0.60f, 0.11f, 0.15f, 1.0f), 1.0f)
-        , BadgeRoot(FLinearColor(0.028f, 0.072f, 0.155f, 1.0f), 3.5f, FLinearColor(0.14f, 0.36f, 0.72f, 1.0f), 1.0f)
+    FThemeBrushes()
+        : SurfaceContainer(FStyleColors::Recessed, 6.0f, FStyleColors::InputOutline, 1.0f)
+        , SegmentedTrack(FStyleColors::Recessed, 6.0f, FStyleColors::InputOutline, 1.0f)
+        , SegmentedActive(FStyleColors::Hover, 4.5f)
+        , SegmentedIdle(FStyleColors::Transparent, 4.5f)
+        , SubtleTag(FStyleColors::Hover, 3.0f)
+        , HairlineBanner(FStyleColors::Dropdown, 6.0f, FStyleColors::InputOutline, 1.0f)
+        , StatusDot(FStyleColors::White, 3.5f, FVector2f(7.0f, 7.0f))
     {}
 
-    const FSlateBrush* GetBadgeBrush(EBadgeTone Tone) const
+    static FSlateColor GetDotColor(EStatusTone Tone)
     {
         switch (Tone)
         {
-        case EBadgeTone::Success:  return &BadgeSuccess;
-        case EBadgeTone::Info:     return &BadgeInfo;
-        case EBadgeTone::Warning:  return &BadgeWarning;
-        case EBadgeTone::Dirty:    return &BadgeDirty;
-        case EBadgeTone::Redirect: return &BadgeRedirect;
-        case EBadgeTone::Danger:   return &BadgeDanger;
-        case EBadgeTone::Root:     return &BadgeRoot;
-        default:                   return &BadgeNeutral;
-        }
-    }
-
-    static FLinearColor GetBadgeTextColor(EBadgeTone Tone)
-    {
-        switch (Tone)
-        {
-        case EBadgeTone::Success:  return FLinearColor(0.28f, 0.88f, 0.52f, 1.0f);
-        case EBadgeTone::Info:     return FLinearColor(0.32f, 0.78f, 1.00f, 1.0f);
-        case EBadgeTone::Warning:  return FLinearColor(1.00f, 0.76f, 0.26f, 1.0f);
-        case EBadgeTone::Dirty:    return FLinearColor(1.00f, 0.58f, 0.28f, 1.0f);
-        case EBadgeTone::Redirect: return FLinearColor(0.80f, 0.54f, 1.00f, 1.0f);
-        case EBadgeTone::Danger:   return FLinearColor(1.00f, 0.42f, 0.46f, 1.0f);
-        case EBadgeTone::Root:     return FLinearColor(0.55f, 0.78f, 1.00f, 1.0f);
-        default:                   return FLinearColor(0.68f, 0.72f, 0.80f, 1.0f);
+        case EStatusTone::Ok:        return FStyleColors::Success;
+        case EStatusTone::Attention: return FStyleColors::Warning;
+        case EStatusTone::Error:     return FStyleColors::Error;
+        default:                     return FStyleColors::Foreground;
         }
     }
 };
 
-static const FPalette& Palette()
+static const FThemeBrushes& Theme()
 {
-    static const FPalette Instance;
+    static const FThemeBrushes Instance;
     return Instance;
 }
 
-static TSharedRef<SWidget> MakeBadge(const FString& Text, EBadgeTone Tone, float FontSize = 8.5f, const FString& ToolTip = FString())
+static TSharedRef<SWidget> MakeStatusDot(EStatusTone Tone)
+{
+    return SNew(SImage)
+        .Image(&Theme().StatusDot)
+        .DesiredSizeOverride(FVector2D(7.0f, 7.0f))
+        .ColorAndOpacity(FThemeBrushes::GetDotColor(Tone));
+}
+
+static TSharedRef<SWidget> MakeSubtlePill(const FString& Text, const FString& ToolTip = FString())
 {
     return SNew(SBorder)
-        .BorderImage(Palette().GetBadgeBrush(Tone))
-        .Padding(FMargin(6.0f, 1.5f))
+        .BorderImage(&Theme().SubtleTag)
+        .Padding(FMargin(5.0f, 1.0f))
         .ToolTipText(ToolTip.IsEmpty() ? FText::GetEmpty() : Label(ToolTip))
         [
             SNew(STextBlock)
             .Text(Label(Text))
-            .Font(FCoreStyle::GetDefaultFontStyle("Bold", FontSize))
-            .ColorAndOpacity(FPalette::GetBadgeTextColor(Tone))
+            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 7.8f))
+            .ColorAndOpacity(FSlateColor::UseSubduedForeground())
         ];
 }
 
@@ -178,7 +136,7 @@ struct FItem
     TArray<FName> ChainPackages;
     FString Status;
     FString BlockReason;
-    TArray<FStatusTag> Tags;
+    EStatusTone StatusTone = EStatusTone::Ok;
     FAssetData Asset;
     FJson State;
 
@@ -188,7 +146,6 @@ struct FItem
     bool Redirect = false;
     bool Dirty = false;
     bool HasIssue = false;
-    bool HasBlockingError = false;
     int32 SeverityRank = 4;
 };
 using FEntry = TSharedPtr<FItem>;
@@ -308,7 +265,7 @@ static FJson Query(FJson Request, const FString& Script, const FString& Python)
 }
 
 // -----------------------------------------------------------------------------
-// Forward Declaration & Multi-Column Table Row
+// Forward Declaration & Minimalist Table Row
 // -----------------------------------------------------------------------------
 class SCheck;
 
@@ -343,115 +300,117 @@ public:
         ChildSlot
         [
             SNew(SBorder)
-            .BorderImage(FAppStyle::GetBrush("Brushes.Recessed"))
-            .Padding(12.0f)
+            .BorderImage(FAppStyle::GetBrush("Brushes.Panel"))
+            .Padding(FMargin(18.0f, 16.0f, 18.0f, 14.0f))
             [
                 SNew(SVerticalBox)
 
-                // 1. Header Banner (Workspace + Live Stats)
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                // 1. Quiet Header + Apple-Style Segmented Control
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
                 [
-                    BuildHeaderBanner()
+                    BuildHeader()
                 ]
 
-                // 2. Inline Busy Indicator (visible only while Busy)
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                // 2. Inline Busy Strip (collapsed when idle)
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
                 [
                     SNew(SBorder)
-                    .BorderImage(&Palette().BusyBanner)
+                    .BorderImage(&Theme().HairlineBanner)
                     .Padding(FMargin(12.0f, 7.0f))
                     .Visibility_Lambda([this] { return Busy ? EVisibility::Visible : EVisibility::Collapsed; })
                     [
                         SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 10.0f, 0.0f)
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 9.0f, 0.0f)
                         [
-                            SNew(SCircularThrobber).Radius(8.0f)
+                            SNew(SCircularThrobber).Radius(7.0f)
                         ]
                         + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
                         [
                             SNew(STextBlock)
                             .Text_Lambda([this] { return Label(BusyMessage); })
-                            .ColorAndOpacity(FLinearColor(0.55f, 0.84f, 1.0f, 1.0f))
-                            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9))
+                            .ColorAndOpacity(FStyleColors::Foreground)
                         ]
                     ]
                 ]
 
-                // 3. Inline Error Banner (visible only when LastError is non-empty)
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                // 3. Inline Error Strip (collapsed when no error)
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
                 [
                     SNew(SBorder)
-                    .BorderImage(&Palette().ErrorBanner)
+                    .BorderImage(&Theme().HairlineBanner)
                     .Padding(FMargin(12.0f, 7.0f))
                     .Visibility_Lambda([this] { return LastError.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
                     [
                         SNew(SHorizontalBox)
                         + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
                         [
-                            SNew(SImage)
-                            .Image(FAppStyle::GetBrush("Icons.ErrorWithColor"))
-                            .DesiredSizeOverride(FVector2D(16.0f, 16.0f))
+                            MakeStatusDot(EStatusTone::Error)
                         ]
                         + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
                         [
                             SNew(STextBlock)
                             .Text_Lambda([this] { return Label(LastError); })
-                            .ColorAndOpacity(FLinearColor(1.0f, 0.62f, 0.65f, 1.0f))
+                            .ColorAndOpacity(FStyleColors::Error)
                             .AutoWrapText(true)
                         ]
                         + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.0f, 0.0f, 0.0f, 0.0f)
                         [
                             SNew(SButton)
                             .ButtonStyle(FAppStyle::Get(), "SimpleButton")
-                            .ToolTipText(Label(TEXT("关闭错误提示")))
+                            .ToolTipText(Label(TEXT("关闭提示")))
                             .OnClicked_Lambda([this] { LastError.Reset(); return FReply::Handled(); })
                             [
                                 SNew(SImage)
                                 .Image(FAppStyle::GetBrush("Icons.X"))
-                                .ColorAndOpacity(FSlateColor::UseForeground())
+                                .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                             ]
                         ]
                     ]
                 ]
 
-                // 4. Target Changelist & Create Changelist Card
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                // 4. Flat Toolbar: Target Changelist + Create New
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
                 [
                     SNew(SBox)
                     .IsEnabled_Lambda([this] { return !Busy; })
                     [
-                        BuildChangelistCard()
+                        BuildChangelistBar()
                     ]
                 ]
 
-                // 5. Filter Tabs, Search Box, and Batch Selection Bar
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                // 5. Flat Toolbar: Search + Minimal Batch Selection Actions
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
                 [
                     SNew(SBox)
                     .IsEnabled_Lambda([this] { return !Busy; })
                     [
-                        BuildFilterAndSelectionBar()
+                        BuildSearchAndSelectionBar()
                     ]
                 ]
 
-                // 6. Main Resizable Splitter: Dependency List + Interactive Reference Chain Detail
+                // 6. Main Resizable Content: Table + Reference Chain Detail
                 + SVerticalBox::Slot().FillHeight(1.0f)
                 [
                     SNew(SSplitter)
                     .Orientation(Orient_Vertical)
-                    .PhysicalSplitterHandleSize(6.0f)
-                    + SSplitter::Slot().Value(0.72f).MinSize(180.0f)
+                    .PhysicalSplitterHandleSize(8.0f)
+                    + SSplitter::Slot().Value(0.74f).MinSize(180.0f)
                     [
-                        BuildListCard()
+                        BuildListSurface()
                     ]
-                    + SSplitter::Slot().Value(0.28f).MinSize(110.0f)
+                    + SSplitter::Slot().Value(0.26f).MinSize(105.0f)
                     [
-                        BuildDetailCard()
+                        BuildDetailSurface()
                     ]
                 ]
 
-                // 7. Footer Action Bar
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 10.0f, 0.0f, 0.0f)
+                // 7. Hairline Divider + macOS-Sheet Style Footer
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 12.0f, 0.0f, 10.0f)
+                [
+                    SNew(SSeparator).Thickness(1.0f)
+                ]
+                + SVerticalBox::Slot().AutoHeight()
                 [
                     BuildFooterBar()
                 ]
@@ -508,7 +467,6 @@ public:
 
     void JumpToPackage(FName PackageName)
     {
-        // Try finding in currently visible items first
         for (const FEntry& Row : Visible)
         {
             if (Row->Package == PackageName)
@@ -520,7 +478,6 @@ public:
                 return;
             }
         }
-        // If hidden by current filter, switch to All and select it
         for (const FEntry& Row : Items)
         {
             if (Row->Package == PackageName)
@@ -536,7 +493,6 @@ public:
                 return;
             }
         }
-        // Fallback: locate directly in Content Browser
         TArray<FAssetData> Found;
         Registry().GetAssetsByPackageName(PackageName, Found);
         if (Found.Num() > 0)
@@ -573,62 +529,46 @@ private:
     FName SortColumn = ColStatus;
     EColumnSortMode::Type SortMode = EColumnSortMode::Ascending;
 
-    // Cached summary counts updated inside Filter()
     int32 IssueCount = 0;
     int32 MovableCount = 0;
     int32 RedirectCount = 0;
     int32 DirtyCount = 0;
 
     // -------------------------------------------------------------------------
-    // Dynamic Counts for Live UI Feedback
+    // Dynamic Counts
     // -------------------------------------------------------------------------
     int32 CountCheckedMovable() const
     {
         int32 Count = 0;
-        for (const FEntry& Row : Items)
-        {
-            if (Row->Checked && Row->CanMove) ++Count;
-        }
+        for (const FEntry& Row : Items) if (Row->Checked && Row->CanMove) ++Count;
         return Count;
     }
 
     int32 CountCheckedRedirectors() const
     {
         int32 Count = 0;
-        for (const FEntry& Row : Items)
-        {
-            if (Row->Checked && Row->Redirect) ++Count;
-        }
+        for (const FEntry& Row : Items) if (Row->Checked && Row->Redirect) ++Count;
         return Count;
     }
 
     int32 CountTotalChecked() const
     {
         int32 Count = 0;
-        for (const FEntry& Row : Items)
-        {
-            if (Row->Checked) ++Count;
-        }
+        for (const FEntry& Row : Items) if (Row->Checked) ++Count;
         return Count;
     }
 
     int32 CountVisibleMovable() const
     {
         int32 Count = 0;
-        for (const FEntry& Row : Visible)
-        {
-            if (Row->CanMove) ++Count;
-        }
+        for (const FEntry& Row : Visible) if (Row->CanMove) ++Count;
         return Count;
     }
 
     int32 CountVisibleRedirectors() const
     {
         int32 Count = 0;
-        for (const FEntry& Row : Visible)
-        {
-            if (Row->Redirect) ++Count;
-        }
+        for (const FEntry& Row : Visible) if (Row->Redirect) ++Count;
         return Count;
     }
 
@@ -654,307 +594,20 @@ private:
         const bool bCheck = (NewState == ECheckBoxState::Checked);
         for (FEntry& Row : Visible)
         {
-            if (Row->CanMove || Row->Redirect)
-            {
-                Row->Checked = bCheck;
-            }
+            if (Row->CanMove || Row->Redirect) Row->Checked = bCheck;
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Formatting Helpers
-    // -------------------------------------------------------------------------
     FString GetChangeDescription(const FString& Id) const
     {
         if (!Changes.IsValid() || Id.IsEmpty() || !Changes->HasField(Id)) return FString();
         return Changes->GetStringField(Id);
     }
 
-    FString ChoiceLabel(const FString& Id, int32 MaxDescLen = 52) const
-    {
-        if (Id.IsEmpty()) return TEXT("请选择目标变更单...");
-        FString Desc = GetChangeDescription(Id);
-        if (Desc.Len() > MaxDescLen)
-        {
-            Desc = Desc.Left(MaxDescLen) + TEXT("…");
-        }
-        return Desc.IsEmpty() ? (TEXT("#") + Id) : FString::Printf(TEXT("#%s   %s"), *Id, *Desc);
-    }
-
     // -------------------------------------------------------------------------
-    // UI Builders
+    // Minimalist UI Builders
     // -------------------------------------------------------------------------
-    TSharedRef<SWidget> MakeStatPill(
-        const FString& Caption,
-        TAttribute<FText> ValueText,
-        EBadgeTone Tone,
-        TAttribute<EVisibility> VisibilityAttr = EVisibility::Visible,
-        FOnClicked OnClick = FOnClicked())
-    {
-        TSharedRef<SWidget> Content = SNew(SBorder)
-            .BorderImage(Palette().GetBadgeBrush(Tone))
-            .Padding(FMargin(9.0f, 4.0f))
-            [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
-                [
-                    SNew(STextBlock)
-                    .Text(Label(Caption))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
-                    .ColorAndOpacity(FLinearColor(0.76f, 0.80f, 0.86f, 0.92f))
-                ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                [
-                    SNew(STextBlock)
-                    .Text(ValueText)
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.5f))
-                    .ColorAndOpacity(FPalette::GetBadgeTextColor(Tone))
-                ]
-            ];
-
-        if (OnClick.IsBound())
-        {
-            return SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "InvisibleButton")
-                .ContentPadding(0.0f)
-                .Visibility(VisibilityAttr)
-                .ToolTipText(Label(TEXT("点击筛选：") + Caption))
-                .OnClicked(OnClick)
-                [
-                    Content
-                ];
-        }
-
-        return SNew(SBox)
-            .Visibility(VisibilityAttr)
-            [
-                Content
-            ];
-    }
-
-    TSharedRef<SWidget> BuildHeaderBanner()
-    {
-        return SNew(SBorder)
-            .BorderImage(&Palette().HeaderCard)
-            .Padding(FMargin(14.0f, 10.0f))
-            [
-                SNew(SHorizontalBox)
-                // Left: Icon + Title + Workspace
-                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-                [
-                    SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 10.0f, 0.0f)
-                    [
-                        SNew(SImage)
-                        .Image(FAppStyle::GetBrush("SourceControl.Changelist"))
-                        .DesiredSizeOverride(FVector2D(22.0f, 22.0f))
-                        .ColorAndOpacity(FLinearColor(0.35f, 0.72f, 1.0f, 1.0f))
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                    [
-                        SNew(SVerticalBox)
-                        + SVerticalBox::Slot().AutoHeight()
-                        [
-                            SNew(SHorizontalBox)
-                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                            [
-                                SNew(STextBlock)
-                                .Text(Label(TEXT("P4 依赖检查")))
-                                .Font(FCoreStyle::GetDefaultFontStyle("Bold", 11.5f))
-                                .ColorAndOpacity(FLinearColor(0.95f, 0.96f, 0.98f, 1.0f))
-                            ]
-                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                            [
-                                SNew(SBorder)
-                                .BorderImage(Palette().GetBadgeBrush(EBadgeTone::Neutral))
-                                .Padding(FMargin(7.0f, 1.5f))
-                                [
-                                    SNew(STextBlock)
-                                    .Text_Lambda([this] { return Label(Workspace.IsEmpty() ? TEXT("连接 P4 中...") : Workspace); })
-                                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 8.5f))
-                                    .ColorAndOpacity(FLinearColor(0.75f, 0.82f, 0.92f, 1.0f))
-                                ]
-                            ]
-                        ]
-                        + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f, 0.0f, 0.0f)
-                        [
-                            SNew(STextBlock)
-                            .Text(Label(TEXT("基于已保存的项目资源递归分析引用 · 双击定位资源 · 右键更多操作")))
-                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
-                            .ColorAndOpacity(FLinearColor(0.54f, 0.58f, 0.66f, 1.0f))
-                        ]
-                    ]
-                ]
-
-                // Right: Live Clickable Stat Pills
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                [
-                    SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("选中"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(Roots.Num()); }), EBadgeTone::Root)
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("总计"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(Items.Num()); }), EBadgeTone::Neutral,
-                            EVisibility::Visible, FOnClicked::CreateLambda([this] { SetFilter(EFilterMode::All); return FReply::Handled(); }))
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("需关注"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(IssueCount); }),
-                            EBadgeTone::Warning, EVisibility::Visible,
-                            FOnClicked::CreateLambda([this] { SetFilter(EFilterMode::Issues); return FReply::Handled(); }))
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("可移入"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(MovableCount); }),
-                            EBadgeTone::Info, EVisibility::Visible,
-                            FOnClicked::CreateLambda([this] { SetFilter(EFilterMode::Movable); return FReply::Handled(); }))
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("重定向器"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(RedirectCount); }),
-                            EBadgeTone::Redirect,
-                            TAttribute<EVisibility>::CreateLambda([this] { return RedirectCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; }),
-                            FOnClicked::CreateLambda([this] { SetFilter(EFilterMode::Redirectors); return FReply::Handled(); }))
-                    ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(3.0f, 0.0f)
-                    [
-                        MakeStatPill(TEXT("未保存"), TAttribute<FText>::CreateLambda([this] { return FText::AsNumber(DirtyCount); }),
-                            EBadgeTone::Dirty,
-                            TAttribute<EVisibility>::CreateLambda([this] { return DirtyCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; }),
-                            FOnClicked::CreateLambda([this] { SetFilter(EFilterMode::Dirty); return FReply::Handled(); }))
-                    ]
-                ]
-            ];
-    }
-
-    TSharedRef<SWidget> BuildChangelistCard()
-    {
-        return SNew(SBorder)
-            .BorderImage(&Palette().SurfaceCard)
-            .Padding(FMargin(12.0f, 9.0f))
-            [
-                SNew(SHorizontalBox)
-                // Target CL label + ComboBox
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SNew(STextBlock)
-                    .Text(Label(TEXT("目标变更单")))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
-                    .ColorAndOpacity(FLinearColor(0.84f, 0.87f, 0.92f, 1.0f))
-                ]
-                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-                [
-                    SAssignNew(Combo, SComboBox<FChoice>)
-                    .OptionsSource(&Choices)
-                    .ToolTipText_Lambda([this] {
-                        return Target.IsEmpty()
-                            ? Label(TEXT("选择要将依赖文件添加或移入的 P4 待提交变更单"))
-                            : Label(TEXT("#") + Target + TEXT("\n") + GetChangeDescription(Target));
-                    })
-                    .OnGenerateWidget_Lambda([this](FChoice V) -> TSharedRef<SWidget> {
-                        const FString Id = V.IsValid() ? *V : FString();
-                        const FString FullDesc = GetChangeDescription(Id);
-                        return SNew(SBox)
-                            .Padding(FMargin(6.0f, 4.0f))
-                            .ToolTipText(Label(TEXT("#") + Id + (FullDesc.IsEmpty() ? FString() : TEXT("\n") + FullDesc)))
-                            [
-                                SNew(SHorizontalBox)
-                                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                                [
-                                    MakeBadge(TEXT("#") + Id, EBadgeTone::Info, 8.5f)
-                                ]
-                                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-                                [
-                                    SNew(STextBlock)
-                                    .Text(Label(FullDesc.IsEmpty() ? TEXT("(无描述)") : FullDesc))
-                                    .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-                                ]
-                            ];
-                    })
-                    .OnSelectionChanged_Lambda([this](FChoice V, ESelectInfo::Type) {
-                        if (V.IsValid())
-                        {
-                            Target = *V;
-                            Filter();
-                        }
-                    })
-                    [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-                        [
-                            SNew(STextBlock)
-                            .Text_Lambda([this] { return Target.IsEmpty() ? FText::GetEmpty() : Label(TEXT("#") + Target); })
-                            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
-                            .ColorAndOpacity(FLinearColor(0.38f, 0.78f, 1.0f, 1.0f))
-                            .Visibility_Lambda([this] { return Target.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
-                        ]
-                        + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock)
-                            .Text_Lambda([this] {
-                                if (Target.IsEmpty()) return Label(TEXT("请选择目标变更单..."));
-                                FString Desc = GetChangeDescription(Target);
-                                return Label(Desc.IsEmpty() ? TEXT("(无描述)") : Desc);
-                            })
-                            .ColorAndOpacity_Lambda([this] {
-                                return Target.IsEmpty()
-                                    ? FSlateColor(FLinearColor(0.55f, 0.58f, 0.65f, 1.0f))
-                                    : FSlateColor(FLinearColor(0.90f, 0.92f, 0.96f, 1.0f));
-                            })
-                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-                        ]
-                    ]
-                ]
-
-                // Divider
-                + SHorizontalBox::Slot().AutoWidth().Padding(14.0f, 2.0f)
-                [
-                    SNew(SSeparator).Orientation(Orient_Vertical).Thickness(1.0f)
-                ]
-
-                // Create New Changelist
-                + SHorizontalBox::Slot().FillWidth(0.68f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                [
-                    SAssignNew(Description, SEditableTextBox)
-                    .HintText(Label(TEXT("输入单行描述以新建变更单（回车创建）...")))
-                    .OnTextCommitted_Lambda([this](const FText&, ETextCommit::Type CommitType) {
-                        if (CommitType == ETextCommit::OnEnter)
-                        {
-                            CreateChangelist();
-                        }
-                    })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(10.0f, 4.0f))
-                    .IsEnabled_Lambda([this] {
-                        return !Busy && Description.IsValid() && !Description->GetText().ToString().TrimStartAndEnd().IsEmpty();
-                    })
-                    .ToolTipText(Label(TEXT("在当前 P4 工作区创建一个新的空变更单并自动选中")))
-                    .OnClicked(this, &SCheck::CreateChangelist)
-                    [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
-                        [
-                            SNew(SImage)
-                            .Image(FAppStyle::GetBrush("Icons.Plus"))
-                            .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
-                            .ColorAndOpacity(FSlateColor::UseForeground())
-                        ]
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock).Text(Label(TEXT("新建变更单")))
-                        ]
-                    ]
-                ]
-            ];
-    }
-
-    TSharedRef<SWidget> MakeFilterTab(
+    TSharedRef<SWidget> MakeSegmentItem(
         EFilterMode Mode,
         const FString& Title,
         TFunction<int32()> CountGetter,
@@ -971,155 +624,289 @@ private:
             [
                 SNew(SBorder)
                 .BorderImage_Lambda([this, Mode]() -> const FSlateBrush* {
-                    return ActiveFilter == Mode ? &Palette().FilterActive : &Palette().FilterIdle;
+                    return ActiveFilter == Mode ? &Theme().SegmentedActive : &Theme().SegmentedIdle;
                 })
-                .Padding(FMargin(10.0f, 5.0f))
+                .Padding(FMargin(10.0f, 4.5f))
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda([Title, CountGetter] {
+                        return Label(FString::Printf(TEXT("%s %d"), *Title, CountGetter()));
+                    })
+                    .Font_Lambda([this, Mode] {
+                        return FCoreStyle::GetDefaultFontStyle(ActiveFilter == Mode ? "Bold" : "Regular", 8.8f);
+                    })
+                    .ColorAndOpacity_Lambda([this, Mode] {
+                        return ActiveFilter == Mode
+                            ? FStyleColors::ForegroundHover
+                            : FSlateColor::UseSubduedForeground();
+                    })
+                ]
+            ];
+    }
+
+    TSharedRef<SWidget> BuildHeader()
+    {
+        return SNew(SHorizontalBox)
+            // Left: Clean Title + Quiet Inline Summary
+            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(STextBlock)
+                    .Text(Label(TEXT("P4 依赖检查")))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12.5f))
+                    .ColorAndOpacity(FStyleColors::ForegroundHover)
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
+                [
+                    SNew(STextBlock)
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                    .Text_Lambda([this] {
+                        const FString Ws = Workspace.IsEmpty() ? TEXT("连接中…") : Workspace;
+                        return Label(FString::Printf(
+                            TEXT("%s  ·  选中 %d  ·  总计 %d  ·  需关注 %d  ·  依据已保存的项目资源"),
+                            *Ws, Roots.Num(), Items.Num(), IssueCount));
+                    })
+                    .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                ]
+            ]
+
+            // Right: Single Cohesive Apple-Style Segmented Control
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(12.0f, 0.0f, 0.0f, 0.0f)
+            [
+                SNew(SBorder)
+                .BorderImage(&Theme().SegmentedTrack)
+                .Padding(2.0f)
+                .IsEnabled_Lambda([this] { return !Busy; })
                 [
                     SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    + SHorizontalBox::Slot().AutoWidth()
                     [
-                        SNew(STextBlock)
-                        .Text_Lambda([Title, CountGetter] {
-                            return Label(FString::Printf(TEXT("%s (%d)"), *Title, CountGetter()));
-                        })
-                        .Font_Lambda([this, Mode] {
-                            return FCoreStyle::GetDefaultFontStyle(ActiveFilter == Mode ? "Bold" : "Regular", 8.8f);
-                        })
-                        .ColorAndOpacity_Lambda([this, Mode] {
-                            return ActiveFilter == Mode
-                                ? FSlateColor(FLinearColor(0.88f, 0.95f, 1.0f, 1.0f))
-                                : FSlateColor(FLinearColor(0.70f, 0.74f, 0.80f, 1.0f));
-                        })
+                        MakeSegmentItem(EFilterMode::Issues, TEXT("需关注"), [this] { return IssueCount; })
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        MakeSegmentItem(EFilterMode::Movable, TEXT("可移入"), [this] { return MovableCount; })
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        MakeSegmentItem(EFilterMode::Redirectors, TEXT("重定向器"), [this] { return RedirectCount; },
+                            TAttribute<EVisibility>::CreateLambda([this] {
+                                return (RedirectCount > 0 || ActiveFilter == EFilterMode::Redirectors)
+                                    ? EVisibility::Visible : EVisibility::Collapsed;
+                            }))
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        MakeSegmentItem(EFilterMode::Dirty, TEXT("未保存"), [this] { return DirtyCount; },
+                            TAttribute<EVisibility>::CreateLambda([this] {
+                                return (DirtyCount > 0 || ActiveFilter == EFilterMode::Dirty)
+                                    ? EVisibility::Visible : EVisibility::Collapsed;
+                            }))
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth()
+                    [
+                        MakeSegmentItem(EFilterMode::All, TEXT("全部"), [this] { return Items.Num(); })
                     ]
                 ]
             ];
     }
 
-    TSharedRef<SWidget> BuildFilterAndSelectionBar()
+    TSharedRef<SWidget> BuildChangelistBar()
     {
         return SNew(SHorizontalBox)
-            // Segmented Filter Pills
-            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                SNew(STextBlock)
+                .Text(Label(TEXT("目标变更单")))
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 9.0f))
+                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+            [
+                SAssignNew(Combo, SComboBox<FChoice>)
+                .OptionsSource(&Choices)
+                .ToolTipText_Lambda([this] {
+                    return Target.IsEmpty()
+                        ? Label(TEXT("选择要加入的 P4 待提交变更单"))
+                        : Label(TEXT("#") + Target + TEXT("\n") + GetChangeDescription(Target));
+                })
+                .OnGenerateWidget_Lambda([this](FChoice V) -> TSharedRef<SWidget> {
+                    const FString Id = V.IsValid() ? *V : FString();
+                    const FString FullDesc = GetChangeDescription(Id);
+                    return SNew(SBox)
+                        .Padding(FMargin(6.0f, 4.0f))
+                        .ToolTipText(Label(TEXT("#") + Id + (FullDesc.IsEmpty() ? FString() : TEXT("\n") + FullDesc)))
+                        [
+                            SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                            [
+                                SNew(STextBlock)
+                                .Text(Label(TEXT("#") + Id))
+                                .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                                .ColorAndOpacity(FStyleColors::ForegroundHover)
+                            ]
+                            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                            [
+                                SNew(STextBlock)
+                                .Text(Label(FullDesc.IsEmpty() ? TEXT("(无描述)") : FullDesc))
+                                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                                .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                            ]
+                        ];
+                })
+                .OnSelectionChanged_Lambda([this](FChoice V, ESelectInfo::Type) {
+                    if (V.IsValid())
+                    {
+                        Target = *V;
+                        Filter();
+                    }
+                })
                 [
-                    MakeFilterTab(EFilterMode::Issues, TEXT("需关注"), [this] { return IssueCount; })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
-                [
-                    MakeFilterTab(EFilterMode::Movable, TEXT("可移入"), [this] { return MovableCount; })
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
-                [
-                    MakeFilterTab(EFilterMode::Redirectors, TEXT("重定向器"), [this] { return RedirectCount; },
-                        TAttribute<EVisibility>::CreateLambda([this] {
-                            return (RedirectCount > 0 || ActiveFilter == EFilterMode::Redirectors) ? EVisibility::Visible : EVisibility::Collapsed;
-                        }))
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 4.0f, 0.0f)
-                [
-                    MakeFilterTab(EFilterMode::Dirty, TEXT("未保存"), [this] { return DirtyCount; },
-                        TAttribute<EVisibility>::CreateLambda([this] {
-                            return (DirtyCount > 0 || ActiveFilter == EFilterMode::Dirty) ? EVisibility::Visible : EVisibility::Collapsed;
-                        }))
-                ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 10.0f, 0.0f)
-                [
-                    MakeFilterTab(EFilterMode::All, TEXT("全部"), [this] { return Items.Num(); })
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+                    [
+                        SNew(STextBlock)
+                        .Text_Lambda([this] { return Target.IsEmpty() ? FText::GetEmpty() : Label(TEXT("#") + Target); })
+                        .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                        .ColorAndOpacity(FStyleColors::ForegroundHover)
+                        .Visibility_Lambda([this] { return Target.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
+                    ]
+                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Text_Lambda([this] {
+                            if (Target.IsEmpty()) return Label(TEXT("请选择目标变更单…"));
+                            const FString Desc = GetChangeDescription(Target);
+                            return Label(Desc.IsEmpty() ? TEXT("(无描述)") : Desc);
+                        })
+                        .ColorAndOpacity_Lambda([this] {
+                            return Target.IsEmpty()
+                                ? FSlateColor::UseSubduedForeground()
+                                : FStyleColors::Foreground;
+                        })
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                    ]
                 ]
             ]
 
-            // Real-time Search Box
+            // Subtle spacing before Create New Changelist
+            + SHorizontalBox::Slot().AutoWidth().Padding(10.0f, 0.0f)
+            [
+                SNullWidget::NullWidget
+            ]
+
+            + SHorizontalBox::Slot().FillWidth(0.62f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+            [
+                SAssignNew(Description, SEditableTextBox)
+                .HintText(Label(TEXT("新建变更单描述（回车创建）…")))
+                .OnTextCommitted_Lambda([this](const FText&, ETextCommit::Type CommitType) {
+                    if (CommitType == ETextCommit::OnEnter) CreateChangelist();
+                })
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            [
+                SNew(SButton)
+                .ButtonStyle(FAppStyle::Get(), "Button")
+                .ContentPadding(FMargin(10.0f, 4.0f))
+                .IsEnabled_Lambda([this] {
+                    return !Busy && Description.IsValid() && !Description->GetText().ToString().TrimStartAndEnd().IsEmpty();
+                })
+                .ToolTipText(Label(TEXT("在当前工作区创建一个空变更单并自动选中")))
+                .OnClicked(this, &SCheck::CreateChangelist)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+                    [
+                        SNew(SImage)
+                        .Image(FAppStyle::GetBrush("Icons.Plus"))
+                        .DesiredSizeOverride(FVector2D(11.0f, 11.0f))
+                        .ColorAndOpacity(FSlateColor::UseForeground())
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock).Text(Label(TEXT("新建")))
+                    ]
+                ]
+            ];
+    }
+
+    TSharedRef<SWidget> BuildSearchAndSelectionBar()
+    {
+        return SNew(SHorizontalBox)
             + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 10.0f, 0.0f)
             [
                 SAssignNew(SearchBox, SSearchBox)
-                .HintText(Label(TEXT("搜索资源名、路径、类型、状态或变更单...")))
+                .HintText(Label(TEXT("搜索资源名、路径、类型、状态或变更单…")))
                 .OnTextChanged_Lambda([this](const FText& NewText) {
                     SearchQuery = NewText.ToString().TrimStartAndEnd();
                     Filter();
                 })
             ]
-
-            // Quick Batch Selection Buttons
-            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
             [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 5.0f, 0.0f)
+                SNew(SButton)
+                .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                .ContentPadding(FMargin(8.0f, 4.0f))
+                .IsEnabled_Lambda([this] { return CountVisibleMovable() > 0; })
+                .ToolTipText(Label(TEXT("勾选当前列表中所有可添加或移入的文件")))
+                .OnClicked_Lambda([this] {
+                    for (FEntry& Row : Visible) if (Row->CanMove) Row->Checked = true;
+                    return FReply::Handled();
+                })
                 [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(8.0f, 4.0f))
-                    .IsEnabled_Lambda([this] { return CountVisibleMovable() > 0; })
-                    .ToolTipText(Label(TEXT("勾选当前列表中所有可添加或移入的文件")))
-                    .OnClicked_Lambda([this] {
-                        for (FEntry& Row : Visible)
-                        {
-                            if (Row->CanMove) Row->Checked = true;
-                        }
-                        return FReply::Handled();
-                    })
-                    [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 4.0f, 0.0f)
-                        [
-                            SNew(SImage)
-                            .Image(FAppStyle::GetBrush("Icons.Check"))
-                            .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
-                            .ColorAndOpacity(FLinearColor(0.35f, 0.80f, 1.0f, 1.0f))
-                        ]
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock).Text(Label(TEXT("全选可移入")))
-                        ]
-                    ]
+                    SNew(STextBlock)
+                    .Text(Label(TEXT("全选可移入")))
+                    .ColorAndOpacity(FSlateColor::UseForeground())
                 ]
-                + SHorizontalBox::Slot().AutoWidth().Padding(0.0f, 0.0f, 5.0f, 0.0f)
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
+            [
+                SNew(SButton)
+                .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                .ContentPadding(FMargin(8.0f, 4.0f))
+                .Visibility_Lambda([this] { return RedirectCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
+                .IsEnabled_Lambda([this] { return CountVisibleRedirectors() > 0; })
+                .ToolTipText(Label(TEXT("勾选当前列表中所有重定向器")))
+                .OnClicked_Lambda([this] {
+                    for (FEntry& Row : Visible) if (Row->Redirect) Row->Checked = true;
+                    return FReply::Handled();
+                })
                 [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(8.0f, 4.0f))
-                    .Visibility_Lambda([this] { return RedirectCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
-                    .IsEnabled_Lambda([this] { return CountVisibleRedirectors() > 0; })
-                    .ToolTipText(Label(TEXT("勾选当前列表中所有重定向器")))
-                    .OnClicked_Lambda([this] {
-                        for (FEntry& Row : Visible)
-                        {
-                            if (Row->Redirect) Row->Checked = true;
-                        }
-                        return FReply::Handled();
-                    })
-                    [
-                        SNew(STextBlock).Text(Label(TEXT("全选重定向器")))
-                    ]
+                    SNew(STextBlock)
+                    .Text(Label(TEXT("全选重定向器")))
+                    .ColorAndOpacity(FSlateColor::UseForeground())
                 ]
-                + SHorizontalBox::Slot().AutoWidth()
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
+            [
+                SNew(SButton)
+                .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                .ContentPadding(FMargin(8.0f, 4.0f))
+                .IsEnabled_Lambda([this] { return CountTotalChecked() > 0; })
+                .ToolTipText(Label(TEXT("取消全部勾选")))
+                .OnClicked_Lambda([this] {
+                    for (FEntry& Row : Items) Row->Checked = false;
+                    return FReply::Handled();
+                })
                 [
-                    SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(8.0f, 4.0f))
-                    .IsEnabled_Lambda([this] { return CountTotalChecked() > 0; })
-                    .ToolTipText(Label(TEXT("取消所有勾选")))
-                    .OnClicked_Lambda([this] {
-                        for (FEntry& Row : Items) Row->Checked = false;
-                        return FReply::Handled();
-                    })
-                    [
-                        SNew(STextBlock).Text(Label(TEXT("清空勾选")))
-                    ]
+                    SNew(STextBlock)
+                    .Text(Label(TEXT("清空勾选")))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                 ]
             ];
     }
 
-    TSharedRef<SWidget> BuildListCard()
+    TSharedRef<SWidget> BuildListSurface()
     {
         return SNew(SBorder)
-            .BorderImage(&Palette().RecessedCard)
+            .BorderImage(&Theme().SurfaceContainer)
             .Padding(1.0f)
             [
                 SNew(SOverlay)
 
-                // ListView with Sortable Multi-Column Header
                 + SOverlay::Slot()
                 [
                     SAssignNew(List, SListView<FEntry>)
@@ -1148,27 +935,27 @@ private:
                         ]
                         + SHeaderRow::Column(ColStatus)
                         .DefaultLabel(Label(TEXT("状态")))
-                        .FillWidth(0.28f)
+                        .FillWidth(0.25f)
                         .SortMode(this, &SCheck::GetColumnSortMode, ColStatus)
                         .OnSort(this, &SCheck::OnColumnSortModeChanged)
                         + SHeaderRow::Column(ColAsset)
-                        .DefaultLabel(Label(TEXT("资源（双击定位）")))
-                        .FillWidth(0.49f)
+                        .DefaultLabel(Label(TEXT("资源")))
+                        .FillWidth(0.51f)
                         .SortMode(this, &SCheck::GetColumnSortMode, ColAsset)
                         .OnSort(this, &SCheck::OnColumnSortModeChanged)
                         + SHeaderRow::Column(ColP4)
-                        .DefaultLabel(Label(TEXT("P4 状态 / 变更单")))
+                        .DefaultLabel(Label(TEXT("P4 变更单")))
                         .FillWidth(0.17f)
                         .SortMode(this, &SCheck::GetColumnSortMode, ColP4)
                         .OnSort(this, &SCheck::OnColumnSortModeChanged)
                         + SHeaderRow::Column(ColActions)
-                        .DefaultLabel(Label(TEXT("操作")))
-                        .FixedWidth(78.0f)
+                        .DefaultLabel(Label(TEXT("")))
+                        .FixedWidth(74.0f)
                         .HAlignHeader(HAlign_Center)
                     )
                 ]
 
-                // Friendly Empty State Overlay
+                // Minimalist Empty State
                 + SOverlay::Slot()
                 .HAlign(HAlign_Center)
                 .VAlign(VAlign_Center)
@@ -1177,43 +964,24 @@ private:
                     .Visibility_Lambda([this] {
                         return (!Busy && Visible.IsEmpty()) ? EVisibility::Visible : EVisibility::Collapsed;
                     })
-                    + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.0f, 0.0f, 0.0f, 8.0f)
-                    [
-                        SNew(SImage)
-                        .Image_Lambda([this]() -> const FSlateBrush* {
-                            if (Items.Num() > 0 && IssueCount == 0 && ActiveFilter == EFilterMode::Issues && SearchQuery.IsEmpty())
-                            {
-                                return FAppStyle::GetBrush("SourceControl.StatusIcon.On");
-                            }
-                            return FAppStyle::GetBrush("Icons.Info");
-                        })
-                        .DesiredSizeOverride(FVector2D(28.0f, 28.0f))
-                        .ColorAndOpacity_Lambda([this] {
-                            if (Items.Num() > 0 && IssueCount == 0 && ActiveFilter == EFilterMode::Issues && SearchQuery.IsEmpty())
-                            {
-                                return FSlateColor(FLinearColor(0.28f, 0.88f, 0.52f, 1.0f));
-                            }
-                            return FSlateColor(FLinearColor(0.55f, 0.60f, 0.70f, 1.0f));
-                        })
-                    ]
-                    + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.0f, 0.0f, 0.0f, 8.0f)
+                    + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.0f, 0.0f, 0.0f, 6.0f)
                     [
                         SNew(STextBlock)
                         .Font(FCoreStyle::GetDefaultFontStyle("Bold", 10.0f))
-                        .ColorAndOpacity(FLinearColor(0.78f, 0.82f, 0.88f, 1.0f))
+                        .ColorAndOpacity(FStyleColors::Foreground)
                         .Text_Lambda([this] {
                             if (Items.IsEmpty()) return Label(TEXT("未找到可检查的项目资源"));
                             if (IssueCount == 0 && ActiveFilter == EFilterMode::Issues && SearchQuery.IsEmpty())
                             {
-                                return Label(FString::Printf(TEXT("所有 %d 个依赖资源状态正常，无需额外处理"), Items.Num()));
+                                return Label(FString::Printf(TEXT("全部 %d 个依赖资源状态正常"), Items.Num()));
                             }
-                            return Label(TEXT("当前筛选或搜索条件下没有匹配项"));
+                            return Label(TEXT("没有符合当前筛选条件的资源"));
                         })
                     ]
                     + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
                     [
                         SNew(SButton)
-                        .ButtonStyle(FAppStyle::Get(), "Button")
+                        .ButtonStyle(FAppStyle::Get(), "SimpleButton")
                         .Visibility_Lambda([this] { return Items.Num() > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
                         .OnClicked_Lambda([this] {
                             ActiveFilter = EFilterMode::All;
@@ -1223,17 +991,19 @@ private:
                             return FReply::Handled();
                         })
                         [
-                            SNew(STextBlock).Text(Label(TEXT("查看全部资源")))
+                            SNew(STextBlock)
+                            .Text(Label(TEXT("显示全部资源")))
+                            .ColorAndOpacity(FStyleColors::Primary)
                         ]
                     ]
                 ]
             ];
     }
 
-    TSharedRef<SWidget> BuildDetailCard()
+    TSharedRef<SWidget> BuildDetailSurface()
     {
         return SNew(SBorder)
-            .BorderImage(&Palette().SurfaceCard)
+            .BorderImage(&Theme().SurfaceContainer)
             .Padding(FMargin(12.0f, 8.0f))
             [
                 SAssignNew(DetailContainer, SBox)
@@ -1247,19 +1017,14 @@ private:
         if (!SelectedItem.IsValid())
         {
             DetailContainer->SetContent(
-                SNew(SVerticalBox)
-                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
+                SNew(SBox)
+                .HAlign(HAlign_Center)
+                .VAlign(VAlign_Center)
                 [
                     SNew(STextBlock)
-                    .Text(Label(TEXT("引用链与详情")))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.5f))
-                    .ColorAndOpacity(FLinearColor(0.84f, 0.87f, 0.92f, 1.0f))
-                ]
-                + SVerticalBox::Slot().FillHeight(1.0f).VAlign(VAlign_Center).HAlign(HAlign_Center)
-                [
-                    SNew(STextBlock)
-                    .Text(Label(TEXT("单击列表中的任意资源查看完整引用链与详情 · 双击定位到内容浏览器 · 右键打开快捷菜单")))
-                    .ColorAndOpacity(FLinearColor(0.52f, 0.56f, 0.64f, 1.0f))
+                    .Text(Label(TEXT("单击任意资源查看完整引用链  ·  双击定位到内容浏览器  ·  右键查看更多操作")))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                 ]
             );
             return;
@@ -1275,55 +1040,42 @@ private:
             const FString StepName = FPackageName::GetShortName(StepPkgStr);
             const FString StepFolder = FPackageName::GetLongPackagePath(StepPkgStr);
             const bool bIsLast = (i == Row->ChainPackages.Num() - 1);
-            const float LeftIndent = FMath::Min(i * 18.0f, 144.0f);
+            const float LeftIndent = FMath::Min(i * 16.0f, 128.0f);
 
             ChainBox->AddSlot()
             .AutoHeight()
-            .Padding(LeftIndent, 2.0f, 0.0f, 2.0f)
+            .Padding(LeftIndent, 0.5f, 0.0f, 0.5f)
             [
                 SNew(SButton)
-                .ButtonStyle(FAppStyle::Get(), "InvisibleButton")
-                .ContentPadding(0.0f)
-                .ToolTipText(Label(TEXT("点击跳转到 ") + StepPkgStr))
+                .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                .ContentPadding(FMargin(6.0f, 2.5f))
+                .ToolTipText(Label(TEXT("点击跳转：") + StepPkgStr))
                 .OnClicked_Lambda([this, StepPkg] {
                     JumpToPackage(StepPkg);
                     return FReply::Handled();
                 })
                 [
-                    SNew(SBorder)
-                    .BorderImage(&Palette().ChainStepCard)
-                    .Padding(FMargin(8.0f, 3.5f))
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
                     [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-                        [
-                            SNew(STextBlock)
-                            .Text(Label(i == 0 ? TEXT("●") : TEXT("↳")))
-                            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
-                            .ColorAndOpacity(bIsLast ? FLinearColor(0.35f, 0.78f, 1.0f, 1.0f) : FLinearColor(0.50f, 0.55f, 0.65f, 1.0f))
-                        ]
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-                        [
-                            MakeBadge(
-                                i == 0 ? TEXT("起点") : FString::Printf(TEXT("#%d"), i + 1),
-                                i == 0 ? EBadgeTone::Root : (bIsLast ? EBadgeTone::Info : EBadgeTone::Neutral),
-                                8.0f)
-                        ]
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
-                        [
-                            SNew(STextBlock)
-                            .Text(Label(StepName))
-                            .Font(FCoreStyle::GetDefaultFontStyle(bIsLast ? "Bold" : "Regular", 9.0f))
-                            .ColorAndOpacity(bIsLast ? FLinearColor(0.95f, 0.97f, 1.0f, 1.0f) : FLinearColor(0.82f, 0.85f, 0.90f, 1.0f))
-                        ]
-                        + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock)
-                            .Text(Label(StepFolder))
-                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
-                            .ColorAndOpacity(FLinearColor(0.48f, 0.52f, 0.60f, 1.0f))
-                            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-                        ]
+                        SNew(STextBlock)
+                        .Text(Label(i == 0 ? TEXT("·") : TEXT("↳")))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(StepName))
+                        .Font(FCoreStyle::GetDefaultFontStyle(bIsLast ? "Bold" : "Regular", 8.8f))
+                        .ColorAndOpacity(bIsLast ? FStyleColors::ForegroundHover : FStyleColors::Foreground)
+                    ]
+                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(StepFolder))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.2f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                     ]
                 ]
             ];
@@ -1331,91 +1083,87 @@ private:
 
         DetailContainer->SetContent(
             SNew(SVerticalBox)
-            // Detail Header Bar
             + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 6.0f)
             [
                 SNew(SHorizontalBox)
                 + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
                 [
                     SNew(STextBlock)
-                    .Text(Label(TEXT("引用链与详情")))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.5f))
-                    .ColorAndOpacity(FLinearColor(0.84f, 0.87f, 0.92f, 1.0f))
-                ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-                [
-                    MakeBadge(FString::Printf(TEXT("共 %d 级引用"), Row->ChainPackages.Num()), EBadgeTone::Neutral, 8.0f)
+                    .Text(Label(FString::Printf(TEXT("引用链（%d 级）"), Row->ChainPackages.Num())))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                    .ColorAndOpacity(FStyleColors::Foreground)
                 ]
                 + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(4.0f, 0.0f)
                 [
                     SNew(STextBlock)
-                    .Text(Label(Row->BlockReason.IsEmpty() ? Row->File : (TEXT("说明：") + Row->BlockReason)))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                    .Text(Label(Row->BlockReason.IsEmpty() ? Row->File : Row->BlockReason))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.3f))
                     .ColorAndOpacity(Row->BlockReason.IsEmpty()
-                        ? FLinearColor(0.52f, 0.56f, 0.64f, 1.0f)
-                        : FLinearColor(1.0f, 0.72f, 0.34f, 1.0f))
+                        ? FSlateColor::UseSubduedForeground()
+                        : (Row->StatusTone == EStatusTone::Error ? FStyleColors::Error : FStyleColors::Warning))
                     .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                     .ToolTipText(Label(Row->File + (Row->BlockReason.IsEmpty() ? FString() : TEXT("\n") + Row->BlockReason)))
                 ]
-                // Quick Detail Action Buttons
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3.0f, 0.0f)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                 [
                     SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(7.0f, 2.5f))
+                    .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                    .ContentPadding(FMargin(6.0f, 2.0f))
                     .Visibility(Row->Dirty ? EVisibility::Visible : EVisibility::Collapsed)
                     .OnClicked_Lambda([this, Row] { SaveSinglePackage(Row); return FReply::Handled(); })
                     [
-                        SNew(SHorizontalBox)
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 4.0f, 0.0f)
-                        [
-                            SNew(SImage).Image(FAppStyle::GetBrush("Icons.Save")).DesiredSizeOverride(FVector2D(12.0f, 12.0f))
-                        ]
-                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-                        [
-                            SNew(STextBlock).Text(Label(TEXT("保存"))).Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
-                        ]
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("保存")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FStyleColors::Foreground)
                     ]
                 ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3.0f, 0.0f)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                 [
                     SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(7.0f, 2.5f))
+                    .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                    .ContentPadding(FMargin(6.0f, 2.0f))
                     .OnClicked_Lambda([this, Row] { SyncAssetToBrowser(Row); return FReply::Handled(); })
                     [
-                        SNew(STextBlock).Text(Label(TEXT("定位资源"))).Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("定位")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                     ]
                 ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3.0f, 0.0f)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                 [
                     SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(7.0f, 2.5f))
+                    .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                    .ContentPadding(FMargin(6.0f, 2.0f))
                     .OnClicked_Lambda([Row] {
                         FPlatformApplicationMisc::ClipboardCopy(*Row->Package.ToString());
                         return FReply::Handled();
                     })
                     [
-                        SNew(STextBlock).Text(Label(TEXT("复制路径"))).Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("复制路径")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                     ]
                 ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(3.0f, 0.0f)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                 [
                     SNew(SButton)
-                    .ButtonStyle(FAppStyle::Get(), "Button")
-                    .ContentPadding(FMargin(7.0f, 2.5f))
+                    .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                    .ContentPadding(FMargin(6.0f, 2.0f))
                     .OnClicked_Lambda([Row] {
                         FPlatformApplicationMisc::ClipboardCopy(*Row->Chain);
                         return FReply::Handled();
                     })
                     [
-                        SNew(STextBlock).Text(Label(TEXT("复制引用链"))).Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("复制引用链")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                     ]
                 ]
             ]
-
-            // Scrollable Interactive Reference Chain
             + SVerticalBox::Slot().FillHeight(1.0f)
             [
                 SNew(SScrollBox)
@@ -1432,12 +1180,11 @@ private:
         return SNew(SHorizontalBox)
             .IsEnabled_Lambda([this] { return !Busy; })
 
-            // Refresh Button
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "Button")
-                .ContentPadding(FMargin(11.0f, 5.5f))
+                .ContentPadding(FMargin(11.0f, 5.0f))
                 .OnClicked(this, &SCheck::Refresh)
                 [
                     SNew(SHorizontalBox)
@@ -1445,7 +1192,7 @@ private:
                     [
                         SNew(SImage)
                         .Image(FAppStyle::GetBrush("Icons.Refresh"))
-                        .DesiredSizeOverride(FVector2D(13.0f, 13.0f))
+                        .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
                         .ColorAndOpacity(FSlateColor::UseForeground())
                     ]
                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
@@ -1455,14 +1202,13 @@ private:
                 ]
             ]
 
-            // Batch Save Dirty Assets Button (only visible when DirtyCount > 0)
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "Button")
-                .ContentPadding(FMargin(11.0f, 5.5f))
+                .ContentPadding(FMargin(11.0f, 5.0f))
                 .Visibility_Lambda([this] { return DirtyCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
-                .ToolTipText(Label(TEXT("调用 UE 保存对话框保存依赖链中的所有未保存资源，并在完成后自动刷新")))
+                .ToolTipText(Label(TEXT("保存依赖链中的所有未保存资源并在完成后刷新")))
                 .OnClicked(this, &SCheck::SaveAllDirty)
                 [
                     SNew(SHorizontalBox)
@@ -1470,60 +1216,50 @@ private:
                     [
                         SNew(SImage)
                         .Image(FAppStyle::GetBrush("Icons.Save"))
-                        .DesiredSizeOverride(FVector2D(13.0f, 13.0f))
-                        .ColorAndOpacity(FLinearColor(1.0f, 0.65f, 0.30f, 1.0f))
+                        .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                        .ColorAndOpacity(FSlateColor::UseForeground())
                     ]
                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                     [
                         SNew(STextBlock).Text_Lambda([this] {
-                            return Label(FString::Printf(TEXT("保存未保存资源 (%d)"), DirtyCount));
+                            return Label(FString::Printf(TEXT("保存未保存 (%d)"), DirtyCount));
                         })
                     ]
                 ]
             ]
 
-            // Live Selection Summary / Guidance
+            // Quiet Selection Status
             + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(8.0f, 0.0f)
             [
                 SNew(STextBlock)
-                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 9.0f))
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.8f))
                 .Text_Lambda([this] {
                     const int32 MoveCnt = CountCheckedMovable();
                     const int32 RedirCnt = CountCheckedRedirectors();
-                    if (MoveCnt == 0 && RedirCnt == 0)
-                    {
-                        return Label(TEXT("勾选需要处理的依赖项，或使用上方「全选可移入」快速批量勾选"));
-                    }
+                    if (MoveCnt == 0 && RedirCnt == 0) return FText::GetEmpty();
                     if (MoveCnt > 0 && Target.IsEmpty())
                     {
-                        return Label(FString::Printf(TEXT("已勾选 %d 个可移入项 — 请先在上方选择或新建目标变更单"), MoveCnt));
+                        return Label(FString::Printf(TEXT("已勾选 %d 项，请先选择目标变更单"), MoveCnt));
                     }
                     TArray<FString> Parts;
                     if (MoveCnt > 0) Parts.Add(FString::Printf(TEXT("%d 个可移入"), MoveCnt));
                     if (RedirCnt > 0) Parts.Add(FString::Printf(TEXT("%d 个重定向器"), RedirCnt));
-                    return Label(TEXT("已勾选：") + FString::Join(Parts, TEXT(" · ")));
+                    return Label(TEXT("已勾选 ") + FString::Join(Parts, TEXT(" · ")));
                 })
                 .ColorAndOpacity_Lambda([this] {
-                    const int32 MoveCnt = CountCheckedMovable();
-                    if (MoveCnt > 0 && Target.IsEmpty())
-                    {
-                        return FSlateColor(FLinearColor(1.0f, 0.74f, 0.28f, 1.0f));
-                    }
-                    if (MoveCnt > 0 || CountCheckedRedirectors() > 0)
-                    {
-                        return FSlateColor(FLinearColor(0.75f, 0.88f, 1.0f, 1.0f));
-                    }
-                    return FSlateColor(FLinearColor(0.55f, 0.59f, 0.67f, 1.0f));
+                    if (CountCheckedMovable() > 0 && Target.IsEmpty()) return FStyleColors::Warning;
+                    return FSlateColor::UseSubduedForeground();
                 })
                 .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
             ]
 
-            // Fix Redirectors Button
+            // Secondary Action: Fix Redirectors (shown when redirectors exist)
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "Button")
-                .ContentPadding(FMargin(12.0f, 5.5f))
+                .ContentPadding(FMargin(12.0f, 5.0f))
+                .Visibility_Lambda([this] { return RedirectCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
                 .IsEnabled_Lambda([this] { return CountCheckedRedirectors() > 0; })
                 .ToolTipText_Lambda([this] {
                     return CountCheckedRedirectors() > 0
@@ -1534,22 +1270,22 @@ private:
                 [
                     SNew(STextBlock).Text_Lambda([this] {
                         const int32 Cnt = CountCheckedRedirectors();
-                        return Label(Cnt > 0 ? FString::Printf(TEXT("预览并修复重定向器 (%d)"), Cnt) : TEXT("预览并修复重定向器"));
+                        return Label(Cnt > 0 ? FString::Printf(TEXT("修复重定向器 (%d)"), Cnt) : TEXT("修复重定向器"));
                     })
                 ]
             ]
 
-            // Primary Action Button: Add / Move Checked Files
+            // Primary Accent Action (Single System Accent Button)
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "PrimaryButton")
-                .ContentPadding(FMargin(14.0f, 5.5f))
+                .ContentPadding(FMargin(14.0f, 5.0f))
                 .IsEnabled_Lambda([this] { return !Target.IsEmpty() && CountCheckedMovable() > 0; })
                 .ToolTipText_Lambda([this] {
                     if (Target.IsEmpty()) return Label(TEXT("请先选择或新建目标变更单"));
                     if (CountCheckedMovable() == 0) return Label(TEXT("请勾选至少一个可添加或移入的文件"));
-                    return Label(FString::Printf(TEXT("确认后将勾选文件添加/移入变更单 #%s（不会自动提交）"), *Target));
+                    return Label(FString::Printf(TEXT("确认后将勾选文件加入变更单 #%s（不会提交）"), *Target));
                 })
                 .OnClicked(this, &SCheck::Move)
                 [
@@ -1561,7 +1297,7 @@ private:
                         {
                             return Label(FString::Printf(TEXT("移入 #%s (%d)"), *Target, Cnt));
                         }
-                        return Label(Cnt > 0 ? FString::Printf(TEXT("添加 / 移入勾选文件 (%d)"), Cnt) : TEXT("添加 / 移入勾选文件"));
+                        return Label(Cnt > 0 ? FString::Printf(TEXT("添加 / 移入 (%d)"), Cnt) : TEXT("添加 / 移入"));
                     })
                 ]
             ];
@@ -1585,7 +1321,7 @@ private:
 
         FMenuBuilder MenuBuilder(true, nullptr);
 
-        MenuBuilder.BeginSection("Selection", Label(TEXT("勾选操作")));
+        MenuBuilder.BeginSection("Selection", Label(TEXT("勾选")));
         if (Row->CanMove || Row->Redirect)
         {
             MenuBuilder.AddMenuEntry(
@@ -1597,7 +1333,7 @@ private:
         if (!RowCl.IsEmpty())
         {
             MenuBuilder.AddMenuEntry(
-                Label(FString::Printf(TEXT("勾选同一变更单 (%s) 的所有可移入项"), *RowCl)),
+                Label(FString::Printf(TEXT("勾选同一变更单 (%s) 的可移入项"), *RowCl)),
                 FText::GetEmpty(),
                 FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Changelist"),
                 FUIAction(FExecuteAction::CreateLambda([this, RowCl] {
@@ -1612,17 +1348,17 @@ private:
         }
         MenuBuilder.EndSection();
 
-        MenuBuilder.BeginSection("Asset", Label(TEXT("资源操作")));
+        MenuBuilder.BeginSection("Asset", Label(TEXT("资源")));
         MenuBuilder.AddMenuEntry(
-            Label(TEXT("定位到内容浏览器")),
-            Label(TEXT("在内容浏览器中选中此资源")),
+            Label(TEXT("在内容浏览器中定位")),
+            FText::GetEmpty(),
             FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Search"),
             FUIAction(FExecuteAction::CreateLambda([this, Row] { SyncAssetToBrowser(Row); })));
         if (Row->Asset.IsValid() && !Row->Redirect)
         {
             MenuBuilder.AddMenuEntry(
-                Label(TEXT("在编辑器中打开")),
-                Label(TEXT("打开此资源的资产编辑器")),
+                Label(TEXT("打开资源")),
+                FText::GetEmpty(),
                 FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.FolderOpen"),
                 FUIAction(FExecuteAction::CreateLambda([this, Row] { OpenAssetEditor(Row); })));
         }
@@ -1630,20 +1366,20 @@ private:
         {
             MenuBuilder.AddMenuEntry(
                 Label(TEXT("保存此资源")),
-                Label(TEXT("保存当前资源并重新检查依赖状态")),
+                FText::GetEmpty(),
                 FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Save"),
                 FUIAction(FExecuteAction::CreateLambda([this, Row] { SaveSinglePackage(Row); })));
         }
         MenuBuilder.AddMenuEntry(
             Label(TEXT("在资源管理器中显示")),
-            Label(TEXT("打开此文件所在的磁盘文件夹")),
+            FText::GetEmpty(),
             FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.FolderOpen"),
             FUIAction(FExecuteAction::CreateLambda([Row] { FPlatformProcess::ExploreFolder(*Row->File); })));
         MenuBuilder.EndSection();
 
-        MenuBuilder.BeginSection("Copy", Label(TEXT("复制信息")));
+        MenuBuilder.BeginSection("Copy", Label(TEXT("复制")));
         MenuBuilder.AddMenuEntry(
-            Label(TEXT("复制资源包路径")),
+            Label(TEXT("复制资源路径")),
             Label(Row->Package.ToString()),
             FSlateIcon(FAppStyle::GetAppStyleSetName(), "GenericCommands.Copy"),
             FUIAction(FExecuteAction::CreateLambda([Row] { FPlatformApplicationMisc::ClipboardCopy(*Row->Package.ToString()); })));
@@ -1729,23 +1465,25 @@ private:
 
     void EvaluateRow(FEntry& Row) const
     {
-        Row->Tags.Reset();
         Row->BlockReason.Reset();
-        Row->HasBlockingError = false;
+        Row->StatusTone = EStatusTone::Ok;
         Row->SeverityRank = 4;
 
         const FString Cl = Row->State->GetStringField(TEXT("cl"));
         const FString Op = Row->State->GetStringField(TEXT("op"));
         const FString P4Issue = Row->State->GetStringField(TEXT("issue"));
 
+        TArray<FString> Labels;
         if (Row->Dirty)
         {
-            Row->Tags.Add({ TEXT("未保存"), EBadgeTone::Dirty });
+            Labels.Add(TEXT("未保存"));
+            Row->StatusTone = EStatusTone::Attention;
             Row->SeverityRank = FMath::Min(Row->SeverityRank, 1);
         }
         if (Row->Redirect)
         {
-            Row->Tags.Add({ TEXT("重定向器"), EBadgeTone::Redirect });
+            Labels.Add(TEXT("重定向器"));
+            Row->StatusTone = EStatusTone::Attention;
             Row->SeverityRank = FMath::Min(Row->SeverityRank, 2);
         }
 
@@ -1755,20 +1493,15 @@ private:
             P4Issue.ParseIntoArray(Parts, TEXT(" · "), true);
             for (const FString& Part : Parts)
             {
-                if (Part == TEXT("未入库"))
+                Labels.Add(Part);
+                if (Part == TEXT("未入库") || Part == TEXT("未校验摘要"))
                 {
-                    Row->Tags.Add({ Part, EBadgeTone::Info });
+                    if (Row->StatusTone != EStatusTone::Error) Row->StatusTone = EStatusTone::Attention;
                     Row->SeverityRank = FMath::Min(Row->SeverityRank, 3);
-                }
-                else if (Part == TEXT("未校验摘要"))
-                {
-                    Row->Tags.Add({ Part, EBadgeTone::Warning });
-                    Row->SeverityRank = FMath::Min(Row->SeverityRank, 2);
                 }
                 else
                 {
-                    Row->Tags.Add({ Part, EBadgeTone::Danger });
-                    Row->HasBlockingError = true;
+                    Row->StatusTone = EStatusTone::Error;
                     Row->SeverityRank = 0;
                 }
             }
@@ -1776,36 +1509,34 @@ private:
 
         if (!Cl.IsEmpty() && Cl != Target)
         {
-            const FString ClLabel = (Cl == TEXT("default")) ? TEXT("在 Default") : TEXT("其他变更单");
-            Row->Tags.Add({ ClLabel, EBadgeTone::Warning });
+            Labels.Add((Cl == TEXT("default")) ? TEXT("在 Default") : TEXT("其他变更单"));
+            if (Row->StatusTone != EStatusTone::Error) Row->StatusTone = EStatusTone::Attention;
             Row->SeverityRank = FMath::Min(Row->SeverityRank, 3);
         }
 
         Row->CanMove = !Row->Dirty && !Row->Redirect && (Target.IsEmpty() || Cl != Target) && !Op.IsEmpty();
         if (!Row->CanMove && !Row->Redirect) Row->Checked = false;
 
-        if (Row->Tags.IsEmpty())
+        if (Labels.IsEmpty())
         {
             Row->Status.Reset();
             Row->HasIssue = false;
+            Row->StatusTone = EStatusTone::Ok;
             Row->SeverityRank = 4;
         }
         else
         {
-            TArray<FString> Texts;
-            for (const FStatusTag& T : Row->Tags) Texts.Add(T.Text);
-            Row->Status = FString::Join(Texts, TEXT(" · "));
+            Row->Status = FString::Join(Labels, TEXT(" · "));
             Row->HasIssue = true;
         }
 
-        // Clear explanation when a row cannot be moved directly
         if (Row->Redirect)
         {
-            Row->BlockReason = TEXT("重定向器需通过下方「预览并修复重定向器」单独处理");
+            Row->BlockReason = TEXT("重定向器请通过底部「修复重定向器」单独处理");
         }
         else if (Row->Dirty)
         {
-            Row->BlockReason = TEXT("存在未保存的改动，请先保存后再移入变更单");
+            Row->BlockReason = TEXT("含未保存改动，请先保存后再移入变更单");
         }
         else if (!Row->CanMove)
         {
@@ -1909,15 +1640,15 @@ private:
         LastError.Reset();
         if (!Create.IsEmpty())
         {
-            BusyMessage = TEXT("正在创建新变更单并刷新依赖状态…");
+            BusyMessage = TEXT("正在创建新变更单并刷新状态…");
         }
         else if (Apply)
         {
-            BusyMessage = FString::Printf(TEXT("正在核对并将 %d 个文件加入变更单 #%s…"), Files.Num(), *Target);
+            BusyMessage = FString::Printf(TEXT("正在核对并将 %d 个文件加入 #%s…"), Files.Num(), *Target);
         }
         else
         {
-            BusyMessage = FString::Printf(TEXT("正在查询 P4 状态并校验 %d 个本地文件…"), Files.Num());
+            BusyMessage = FString::Printf(TEXT("正在查询 P4 并校验 %d 个文件…"), Files.Num());
         }
 
         const FString Script = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(TEXT("P4DependencyCheck"))->GetBaseDir() / TEXT("Resources/check.py"));
@@ -1980,7 +1711,6 @@ private:
         }
         if (!Changes->HasField(Target)) Target.Reset();
 
-        // Populate choices sorted by changelist number descending (newest first)
         Choices.Reset();
         for (const auto& Pair : Changes->Values)
         {
@@ -2168,7 +1898,7 @@ private:
 };
 
 // -----------------------------------------------------------------------------
-// SDependencyRow Implementation
+// SDependencyRow Implementation (Quiet Typography + Minimal Semantic Dot)
 // -----------------------------------------------------------------------------
 void SDependencyRow::Construct(const FArguments& InArgs, const TSharedRef<STableViewBase>& InOwnerTable)
 {
@@ -2177,7 +1907,7 @@ void SDependencyRow::Construct(const FArguments& InArgs, const TSharedRef<STable
     SMultiColumnTableRow<FEntry>::Construct(
         FSuperRowType::FArguments()
         .Style(FAppStyle::Get(), "TableView.AlternatingRow")
-        .Padding(FMargin(0.0f, 3.0f)),
+        .Padding(FMargin(0.0f, 4.5f)),
         InOwnerTable);
 }
 
@@ -2188,8 +1918,8 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
     if (ColumnName == ColCheck)
     {
         const bool bSelectable = Item->CanMove || Item->Redirect;
-        FString Tip = bSelectable
-            ? (Item->Redirect ? TEXT("勾选后可使用「预览并修复重定向器」") : TEXT("勾选后可将此文件添加/移入目标变更单"))
+        const FString Tip = bSelectable
+            ? (Item->Redirect ? TEXT("勾选后可使用「修复重定向器」") : TEXT("勾选后可添加/移入目标变更单"))
             : Item->BlockReason;
 
         return SNew(SBox)
@@ -2206,65 +1936,65 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
 
     if (ColumnName == ColStatus)
     {
-        TSharedRef<SWrapBox> TagWrap = SNew(SWrapBox)
-            .UseAllottedSize(true)
-            .InnerSlotPadding(FVector2D(4.0f, 3.0f));
-
-        if (Item->Tags.IsEmpty())
-        {
-            TagWrap->AddSlot()
-            [
-                MakeBadge(TEXT("正常"), EBadgeTone::Success, 8.5f)
-            ];
-        }
-        else
-        {
-            for (const FStatusTag& StatusTag : Item->Tags)
-            {
-                TagWrap->AddSlot()
-                [
-                    MakeBadge(StatusTag.Text, StatusTag.Tone, 8.5f, Item->BlockReason)
-                ];
-            }
-        }
+        const FString DisplayStatus = Item->Status.IsEmpty() ? TEXT("正常") : Item->Status;
+        const FSlateColor TextColor = (Item->StatusTone == EStatusTone::Ok)
+            ? FSlateColor::UseSubduedForeground()
+            : FStyleColors::Foreground;
 
         return SNew(SBox)
             .VAlign(VAlign_Center)
-            .Padding(FMargin(6.0f, 2.0f))
+            .Padding(FMargin(6.0f, 1.0f))
+            .ToolTipText(Item->BlockReason.IsEmpty() ? Label(DisplayStatus) : Label(DisplayStatus + TEXT("\n") + Item->BlockReason))
             [
-                TagWrap
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 7.0f, 0.0f)
+                [
+                    MakeStatusDot(Item->StatusTone)
+                ]
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                [
+                    SNew(STextBlock)
+                    .Text(Label(DisplayStatus))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.8f))
+                    .ColorAndOpacity(TextColor)
+                    .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                ]
             ];
     }
 
     if (ColumnName == ColAsset)
     {
         TSharedRef<SHorizontalBox> TopLine = SNew(SHorizontalBox);
-        if (Item->IsRoot)
-        {
-            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-            [
-                MakeBadge(TEXT("选中"), EBadgeTone::Root, 8.0f, TEXT("初始选中的根资源"))
-            ];
-        }
-        TopLine->AddSlot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+        TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
         [
             SNew(STextBlock)
             .Text(Label(Item->AssetName))
-            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.2f))
-            .ColorAndOpacity(FLinearColor(0.92f, 0.94f, 0.98f, 1.0f))
+            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+            .ColorAndOpacity(FStyleColors::ForegroundHover)
             .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
         ];
+        if (Item->IsRoot)
+        {
+            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
+            [
+                MakeSubtlePill(TEXT("选中"), TEXT("初始选中的根资源"))
+            ];
+        }
         if (!Item->AssetClass.IsEmpty())
         {
-            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center)
+            TopLine->AddSlot().FillWidth(1.0f).VAlign(VAlign_Center)
             [
-                MakeBadge(Item->AssetClass, Item->Redirect ? EBadgeTone::Redirect : EBadgeTone::Neutral, 7.8f)
+                SNew(STextBlock)
+                .Text(Label(Item->AssetClass))
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.0f))
+                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
             ];
         }
 
         return SNew(SBox)
             .VAlign(VAlign_Center)
-            .Padding(FMargin(8.0f, 2.0f))
+            .Padding(FMargin(8.0f, 1.0f))
             .ToolTipText(Label(Item->Package.ToString() + TEXT("\n\n引用链：\n") + Item->Chain))
             [
                 SNew(SVerticalBox)
@@ -2276,8 +2006,8 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
                 [
                     SNew(STextBlock)
                     .Text(Label(Item->FolderPath))
-                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.2f))
-                    .ColorAndOpacity(FLinearColor(0.52f, 0.56f, 0.65f, 1.0f))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.0f))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                     .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
                 ]
             ];
@@ -2287,64 +2017,38 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
     {
         const FString Action = Item->State.IsValid() ? Item->State->GetStringField(TEXT("action")) : FString();
         const FString Cl = Item->State.IsValid() ? Item->State->GetStringField(TEXT("cl")) : FString();
-        const FString TargetCl = OwnerPanel.IsValid() ? OwnerPanel.Pin()->GetTargetCL() : FString();
 
-        TSharedRef<SHorizontalBox> P4Box = SNew(SHorizontalBox);
-        if (!Action.IsEmpty())
-        {
-            const EBadgeTone ActionTone = (Action == TEXT("add")) ? EBadgeTone::Info
-                : (Action == TEXT("edit")) ? EBadgeTone::Warning : EBadgeTone::Danger;
-            P4Box->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
-            [
-                MakeBadge(Action, ActionTone, 8.0f)
-            ];
-        }
-
-        FString ClText;
-        FLinearColor ClColor(0.65f, 0.70f, 0.78f, 1.0f);
+        FString Summary;
         if (!Cl.IsEmpty())
         {
-            ClText = (Cl == TEXT("default")) ? TEXT("Default") : (TEXT("#") + Cl);
-            if (!TargetCl.IsEmpty() && Cl == TargetCl)
-            {
-                ClColor = FLinearColor(0.30f, 0.88f, 0.54f, 1.0f);
-            }
-            else if (Cl == TEXT("default"))
-            {
-                ClColor = FLinearColor(1.0f, 0.74f, 0.28f, 1.0f);
-            }
-            else
-            {
-                ClColor = FLinearColor(0.86f, 0.88f, 0.94f, 1.0f);
-            }
+            const FString ClLabel = (Cl == TEXT("default")) ? TEXT("Default") : (TEXT("#") + Cl);
+            Summary = Action.IsEmpty() ? ClLabel : (Action + TEXT(" · ") + ClLabel);
         }
-        else if (Action.IsEmpty())
+        else if (!Action.IsEmpty())
         {
-            ClText = Item->CanMove ? TEXT("未入库") : TEXT("已入库");
-            ClColor = Item->CanMove ? FLinearColor(0.32f, 0.78f, 1.0f, 1.0f) : FLinearColor(0.48f, 0.52f, 0.60f, 1.0f);
+            Summary = Action;
         }
-
-        P4Box->AddSlot().FillWidth(1.0f).VAlign(VAlign_Center)
-        [
-            SNew(STextBlock)
-            .Text(Label(ClText))
-            .Font(FCoreStyle::GetDefaultFontStyle(!Cl.IsEmpty() ? "Bold" : "Regular", 8.8f))
-            .ColorAndOpacity(ClColor)
-            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
-        ];
+        else
+        {
+            Summary = Item->CanMove ? TEXT("未入库") : TEXT("已入库");
+        }
 
         return SNew(SBox)
             .VAlign(VAlign_Center)
-            .Padding(FMargin(6.0f, 2.0f))
+            .Padding(FMargin(6.0f, 1.0f))
             [
-                P4Box
+                SNew(STextBlock)
+                .Text(Label(Summary))
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.8f))
+                .ColorAndOpacity(!Cl.IsEmpty() ? FStyleColors::Foreground : FSlateColor::UseSubduedForeground())
+                .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
             ];
     }
 
     if (ColumnName == ColActions)
     {
         return SNew(SHorizontalBox)
-            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "SimpleButton")
@@ -2356,11 +2060,11 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
                 [
                     SNew(SImage)
                     .Image(FAppStyle::GetBrush("Icons.Search"))
-                    .DesiredSizeOverride(FVector2D(13.0f, 13.0f))
-                    .ColorAndOpacity(FSlateColor::UseForeground())
+                    .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                 ]
             ]
-            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "SimpleButton")
@@ -2373,15 +2077,15 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
                 [
                     SNew(SImage)
                     .Image(FAppStyle::GetBrush("Icons.FolderOpen"))
-                    .DesiredSizeOverride(FVector2D(13.0f, 13.0f))
-                    .ColorAndOpacity(FSlateColor::UseForeground())
+                    .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                    .ColorAndOpacity(FSlateColor::UseSubduedForeground())
                 ]
             ]
-            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(2.0f, 0.0f)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(1.0f, 0.0f)
             [
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "SimpleButton")
-                .ToolTipText(Label(TEXT("保存此未保存资源")))
+                .ToolTipText(Label(TEXT("保存未保存资源")))
                 .Visibility(Item->Dirty ? EVisibility::Visible : EVisibility::Collapsed)
                 .OnClicked_Lambda([WeakPanel = OwnerPanel, Entry = Item] {
                     if (auto Panel = WeakPanel.Pin()) Panel->SaveSinglePackage(Entry);
@@ -2390,8 +2094,8 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
                 [
                     SNew(SImage)
                     .Image(FAppStyle::GetBrush("Icons.Save"))
-                    .DesiredSizeOverride(FVector2D(13.0f, 13.0f))
-                    .ColorAndOpacity(FLinearColor(1.0f, 0.62f, 0.28f, 1.0f))
+                    .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                    .ColorAndOpacity(FSlateColor::UseForeground())
                 ]
             ];
     }
@@ -2465,14 +2169,14 @@ public:
                 FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Changelist"),
                 FUIAction(FExecuteAction::CreateLambda([Roots] {
                     const FString Suffix = (Roots.Num() == 1)
-                        ? (TEXT(" - ") + FPackageName::GetShortName(Roots[0].ToString()))
-                        : FString::Printf(TEXT(" - %d 个资源"), Roots.Num());
+                        ? (TEXT(" — ") + FPackageName::GetShortName(Roots[0].ToString()))
+                        : FString::Printf(TEXT(" — %d 个资源"), Roots.Num());
 
                     auto Window = SNew(SWindow)
                         .Title(P4Dependencies::Label(TEXT("P4 依赖检查") + Suffix))
-                        .ClientSize(FVector2D(1240.0f, 760.0f))
-                        .MinWidth(920.0f)
-                        .MinHeight(560.0f)
+                        .ClientSize(FVector2D(1180.0f, 720.0f))
+                        .MinWidth(880.0f)
+                        .MinHeight(540.0f)
                         .SizingRule(ESizingRule::UserSized)
                         [
                             SNew(P4Dependencies::SCheck, Roots)
