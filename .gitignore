@@ -1,0 +1,23 @@
+# Unreal Engine plugin build artifacts
+Binaries/
+Intermediate/
+DerivedDataCache/
+Saved/
+Build/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# IDE / OS files
+.vs/
+.idea/
+.vscode/
+*.sln
+*.suo
+*.user
+*.opensdf
+*.sdf
+*.VC.db
+.DS_Store
+Thumbs.db
