@@ -13,24 +13,44 @@
 #include "IContentBrowserSingleton.h"
 #include "ISourceControlModule.h"
 #include "ISourceControlProvider.h"
+#include "ISourceControlState.h"
 #include "Interfaces/IPluginManager.h"
+#include "MaterialEditingLibrary.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpressionCustomOutput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionStaticBool.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#include "Materials/MaterialFunctionInterface.h"
+#include "Materials/MaterialInstance.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/PackageName.h"
+#include "Misc/ScopedSlowTask.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "SourceControlOperations.h"
+#include "SourceControlWindows.h"
 #include "Styling/AppStyle.h"
 #include "Styling/StyleColors.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "UObject/ObjectRedirector.h"
+#include "UObject/SoftObjectPath.h"
+#include "UObject/UObjectHash.h"
+#include "UObject/UnrealType.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Images/SThrobber.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SComboBox.h"
 #include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
 #include "Widgets/Input/SSearchBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
@@ -146,6 +166,9 @@ struct FItem
     bool Redirect = false;
     bool Dirty = false;
     bool HasIssue = false;
+    bool EditorOnly = false;
+    bool MissingRef = false;
+    TArray<FName> DirectReferencers;
     int32 SeverityRank = 4;
 };
 using FEntry = TSharedPtr<FItem>;
@@ -172,6 +195,8 @@ static TArray<FEntry> Collect(const TArray<FName>& Roots)
     TSet<FName> RootSet(Roots);
     TMap<FName, FString> Chains;
     TMap<FName, TArray<FName>> ChainPaths;
+    TMap<FName, TArray<FName>> PropagatingEdges;
+    TMap<FName, TSet<FName>> ReferencersMap;
 
     for (FName Root : Roots)
     {
@@ -229,10 +254,20 @@ static TArray<FEntry> Collect(const TArray<FName>& Roots)
 
         TArray<FName> Dependencies;
         Registry().GetDependencies(Name, Dependencies, UE::AssetRegistry::EDependencyCategory::Package);
+        TArray<FName> RuntimeDepsArray;
+        Registry().GetDependencies(
+            Name, RuntimeDepsArray,
+            UE::AssetRegistry::EDependencyCategory::Package,
+            UE::AssetRegistry::EDependencyQuery::Propagation);
+        PropagatingEdges.Add(Name, MoveTemp(RuntimeDepsArray));
         for (FName Dep : Dependencies)
         {
             const FString LongName = Dep.ToString();
-            if (Chains.Contains(Dep) || LongName.StartsWith(TEXT("/Script/")) || LongName.StartsWith(TEXT("/Engine/"))) continue;
+            if (LongName.StartsWith(TEXT("/Script/")) || LongName.StartsWith(TEXT("/Engine/"))) continue;
+
+            ReferencersMap.FindOrAdd(Dep).Add(Name);
+
+            if (Chains.Contains(Dep)) continue;
             Chains.Add(Dep, Row->Chain + TEXT("\n  → ") + LongName);
             TArray<FName> NextPath = Row->ChainPackages;
             NextPath.Add(Dep);
@@ -240,7 +275,363 @@ static TArray<FEntry> Collect(const TArray<FName>& Roots)
             Queue.Add(Dep);
         }
     }
+
+    // A longer propagating path may reach an already visited editor-only subtree.
+    TSet<FName> Reachable(Roots);
+    Queue = Roots;
+    for (int32 Index = 0; Index < Queue.Num(); ++Index)
+    {
+        if (const auto* Edges = PropagatingEdges.Find(Queue[Index]))
+        {
+            for (FName Dep : *Edges)
+            {
+                if (Reachable.Contains(Dep)) continue;
+                Reachable.Add(Dep);
+                Queue.Add(Dep);
+            }
+        }
+    }
+    for (FEntry& Row : Out)
+    {
+        Row->EditorOnly = !Reachable.Contains(Row->Package);
+        if (const TSet<FName>* Refs = ReferencersMap.Find(Row->Package))
+        {
+            Row->DirectReferencers = Refs->Array();
+        }
+    }
     return Out;
+}
+
+// -----------------------------------------------------------------------------
+// Safe Stale Reference Cleaner (Obsolete MI Params + Dead EditorOnly Refs)
+// -----------------------------------------------------------------------------
+static bool IsMissingProjectSoftPath(const FSoftObjectPath& Path, const TSet<FName>& KnownMissingPackages)
+{
+    if (Path.IsNull()) return false;
+    const FName PkgName = Path.GetLongPackageFName();
+    if (PkgName.IsNone()) return false;
+    const FString PkgStr = PkgName.ToString();
+    if (PkgStr.StartsWith(TEXT("/Script/")) || PkgStr.StartsWith(TEXT("/Engine/"))) return false;
+    // A depot asset missing only from this workspace must survive cleanup.
+    if (!KnownMissingPackages.Contains(PkgName) || Path.ResolveObject()) return false;
+
+    FString Filename;
+    if (!FPackageName::TryConvertLongPackageNameToFilename(PkgStr, Filename)) return false;
+    Filename = FPaths::ConvertRelativePathToFull(Filename);
+    const FString ProjectDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+    if (!FPaths::IsUnderDirectory(Filename, ProjectDir)) return false;
+    return !FPaths::FileExists(Filename + TEXT(".uasset")) && !FPaths::FileExists(Filename + TEXT(".umap"));
+}
+
+static void InspectOrCleanEditorOnlyProperty(
+    FProperty* Prop,
+    void* ValuePtr,
+    bool bInEditorOnly,
+    UObject* OwnerObj,
+    const TSet<FName>& KnownMissingPackages,
+    bool bApply,
+    TArray<FString>& OutFindings,
+    bool& bOutModified,
+    int32 Depth = 0)
+{
+    if (!Prop || !ValuePtr || Depth > 8) return;
+    if (Prop->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient)) return;
+
+    const bool bEditorOnly = bInEditorOnly || Prop->HasAnyPropertyFlags(CPF_EditorOnly);
+
+    if (FSoftObjectProperty* SoftProp = CastField<FSoftObjectProperty>(Prop))
+    {
+        if (!bEditorOnly) return;
+        FSoftObjectPtr* SoftPtr = SoftProp->GetPropertyValuePtr(ValuePtr);
+        if (SoftPtr && IsMissingProjectSoftPath(SoftPtr->ToSoftObjectPath(), KnownMissingPackages))
+        {
+            OutFindings.Add(FString::Printf(TEXT("失效仅编辑器引用 %s → %s"),
+                *Prop->GetName(), *SoftPtr->ToSoftObjectPath().ToString()));
+            if (bApply)
+            {
+                if (!bOutModified) OwnerObj->Modify();
+                *SoftPtr = FSoftObjectPtr();
+                bOutModified = true;
+            }
+        }
+        return;
+    }
+
+    if (FStructProperty* StructProp = CastField<FStructProperty>(Prop))
+    {
+        if (StructProp->Struct == TBaseStructure<FSoftObjectPath>::Get())
+        {
+            if (!bEditorOnly) return;
+            FSoftObjectPath* SoftPath = static_cast<FSoftObjectPath*>(ValuePtr);
+            if (SoftPath && IsMissingProjectSoftPath(*SoftPath, KnownMissingPackages))
+            {
+                OutFindings.Add(FString::Printf(TEXT("失效仅编辑器路径 %s → %s"),
+                    *Prop->GetName(), *SoftPath->ToString()));
+                if (bApply)
+                {
+                    if (!bOutModified) OwnerObj->Modify();
+                    SoftPath->Reset();
+                    bOutModified = true;
+                }
+            }
+            return;
+        }
+        if (StructProp->Struct)
+        {
+            for (TFieldIterator<FProperty> It(StructProp->Struct); It; ++It)
+            {
+                FProperty* ChildProp = *It;
+                for (int32 ArrIdx = 0; ArrIdx < ChildProp->ArrayDim; ++ArrIdx)
+                {
+                    void* ChildPtr = ChildProp->ContainerPtrToValuePtr<void>(ValuePtr, ArrIdx);
+                    InspectOrCleanEditorOnlyProperty(
+                        ChildProp, ChildPtr, bEditorOnly, OwnerObj, KnownMissingPackages, bApply, OutFindings, bOutModified, Depth + 1);
+                }
+            }
+        }
+        return;
+    }
+
+    if (FArrayProperty* ArrayProp = CastField<FArrayProperty>(Prop))
+    {
+        FScriptArrayHelper Helper(ArrayProp, ValuePtr);
+        for (int32 i = 0; i < Helper.Num(); ++i)
+        {
+            InspectOrCleanEditorOnlyProperty(
+                ArrayProp->Inner, Helper.GetRawPtr(i), bEditorOnly, OwnerObj, KnownMissingPackages, bApply, OutFindings, bOutModified, Depth + 1);
+        }
+        return;
+    }
+
+    if (FMapProperty* MapProp = CastField<FMapProperty>(Prop))
+    {
+        FScriptMapHelper Helper(MapProp, ValuePtr);
+        for (int32 i = 0; i < Helper.GetMaxIndex(); ++i)
+        {
+            if (!Helper.IsValidIndex(i)) continue;
+            InspectOrCleanEditorOnlyProperty(
+                MapProp->ValueProp, Helper.GetValuePtr(i), bEditorOnly, OwnerObj, KnownMissingPackages, bApply, OutFindings, bOutModified, Depth + 1);
+        }
+    }
+}
+
+using FParamKey = TPair<EMaterialParameterType, FMaterialParameterInfo>;
+
+static TSet<FParamKey> FindHiddenTextureOverrides(UMaterialInstanceConstant* MIC, UMaterial* Material)
+{
+    if (MIC->TextureParameterValues.IsEmpty() && MIC->TextureCollectionParameterValues.IsEmpty()
+        && MIC->RuntimeVirtualTextureParameterValues.IsEmpty() && MIC->SparseVolumeTextureParameterValues.IsEmpty()
+        && MIC->FontParameterValues.IsEmpty()) return {};
+
+    auto ReadSwitch = [MIC](const UMaterialExpressionStaticBoolParameter* Param, bool& Value) {
+        FGuid Id;
+        return Param && !Param->DynamicBranch && MIC->GetStaticSwitchParameterValue(FMaterialParameterInfo(Param->ParameterName), Value, Id);
+    };
+
+    // Only a known static choice excludes a path. Shared parameters can also be reached on an active path.
+    TSet<FParamKey> Active, Hidden;
+    TSet<TPair<UMaterialExpression*, bool>> Visited;
+    TFunction<void(UMaterialExpression*, bool)> Visit = [&](UMaterialExpression* Expr, bool bActive) {
+        if (!Expr || Visited.Contains({Expr, bActive})) return;
+        Visited.Add({Expr, bActive});
+
+        if (Expr->HasAParameterName())
+        {
+            const auto Type = Expr->GetParameterType();
+            if (!IsNumericMaterialParameter(Type) && !IsStaticMaterialParameter(Type))
+                (bActive ? Active : Hidden).Add({Type, FMaterialParameterInfo(Expr->GetParameterName())});
+        }
+
+        bool Value = false;
+        if (auto* Param = Cast<UMaterialExpressionStaticSwitchParameter>(Expr); ReadSwitch(Param, Value))
+        {
+            Visit(Param->A.GetTracedInput().Expression, bActive && Value);
+            Visit(Param->B.GetTracedInput().Expression, bActive && !Value);
+            return;
+        }
+        if (auto* Switch = Cast<UMaterialExpressionStaticSwitch>(Expr))
+        {
+            UMaterialExpression* Condition = Switch->Value.GetTracedInput().Expression;
+            bool bKnown = true;
+            if (!Condition) Value = Switch->DefaultValue;
+            else if (auto* Constant = Cast<UMaterialExpressionStaticBool>(Condition)) Value = Constant->Value;
+            else bKnown = !Condition->IsA<UMaterialExpressionStaticSwitchParameter>() && ReadSwitch(Cast<UMaterialExpressionStaticBoolParameter>(Condition), Value);
+            if (bKnown)
+            {
+                Visit(Switch->A.GetTracedInput().Expression, bActive && Value);
+                Visit(Switch->B.GetTracedInput().Expression, bActive && !Value);
+                return;
+            }
+        }
+
+        // As in UMaterial::RecursiveGetExpressionChain, keep all function inputs and outputs in play.
+        if (auto* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+            for (const auto& Output : Call->FunctionOutputs) Visit(Output.ExpressionOutput, bActive);
+        for (FExpressionInputIterator It(Expr); It; ++It) Visit(It->GetTracedInput().Expression, bActive);
+    };
+
+    for (int32 Property = 0; Property < MP_MAX; ++Property)
+    {
+        if (auto* Input = Material->GetExpressionInputForProperty(EMaterialProperty(Property)))
+            Visit(Input->GetTracedInput().Expression, true);
+    }
+    for (UMaterialExpression* Expr : Material->GetExpressions())
+    {
+        if (Expr && (Expr->IsA<UMaterialExpressionCustomOutput>() || Expr->IsA<UMaterialExpressionFunctionOutput>())) Visit(Expr, true);
+    }
+
+    Hidden = Hidden.Difference(Active);
+    if (Hidden.IsEmpty()) return {};
+
+    // Same direct-child query as UMaterialEditingLibrary::GetChildInstances, including unsaved assets.
+    TMultiMap<FName, FString> Tags;
+    Tags.Add(GET_MEMBER_NAME_CHECKED(UMaterialInstance, Parent), FAssetData(MIC).GetExportTextName());
+    TArray<FAssetData> Children;
+    Registry().GetAssetsByTagValues(Tags, Children);
+    if (!Children.IsEmpty()) return {};
+
+    // Skip if any redirector still points to this MI (un-resaved child MIs on disk may still inherit via the old path).
+    TArray<FName> Referencers;
+    Registry().GetReferencers(MIC->GetOutermost()->GetFName(), Referencers, UE::AssetRegistry::EDependencyCategory::Package);
+    for (FName RefPkg : Referencers)
+    {
+        TArray<FAssetData> RefAssets;
+        Registry().GetAssetsByPackageName(RefPkg, RefAssets);
+        for (const FAssetData& Asset : RefAssets)
+        {
+            if (Asset.IsRedirector()) return {};
+        }
+    }
+    return Hidden;
+}
+
+static bool HasUnresolvedMaterialFunction(UMaterial* Material)
+{
+    TSet<const UMaterialFunctionInterface*> Visited;
+    TFunction<bool(const TConstArrayView<TObjectPtr<UMaterialExpression>>&)> Check =
+        [&](const TConstArrayView<TObjectPtr<UMaterialExpression>>& Exprs) -> bool {
+        for (const UMaterialExpression* Expr : Exprs)
+        {
+            const auto* Call = Cast<UMaterialExpressionMaterialFunctionCall>(Expr);
+            if (!Call) continue;
+            if (!IsValid(Call->MaterialFunction) || Call->MaterialFunction->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad))
+                return true;
+            if (!Visited.Contains(Call->MaterialFunction))
+            {
+                Visited.Add(Call->MaterialFunction);
+                if (Check(Call->MaterialFunction->GetExpressions())) return true;
+            }
+        }
+        return false;
+    };
+    return Check(Material->GetExpressions());
+}
+
+static void InspectOrCleanPackage(
+    UPackage* Pkg,
+    const TSet<FName>& KnownMissingPackages,
+    bool bApply,
+    TArray<FString>& OutFindings,
+    bool& bOutModified,
+    TSet<UMaterial*>* OutMaterialsToRebuild = nullptr)
+{
+    if (!Pkg) return;
+    TArray<UObject*> Objects;
+    GetObjectsWithPackage(Pkg, Objects, /*bIncludeNestedObjects=*/true);
+
+    for (UObject* Obj : Objects)
+    {
+        if (!IsValid(Obj) || Obj->HasAnyFlags(RF_Transient)) continue;
+
+        bool bObjModified = false;
+
+#if WITH_EDITORONLY_DATA
+        if (UMaterialInterface* MatInterface = Cast<UMaterialInterface>(Obj))
+        {
+            if (!MatInterface->PreviewMesh.IsNull()
+                && IsMissingProjectSoftPath(MatInterface->PreviewMesh, KnownMissingPackages))
+            {
+                OutFindings.Add(FString::Printf(TEXT("失效预览模型 PreviewMesh → %s"),
+                    *MatInterface->PreviewMesh.ToString()));
+                if (bApply)
+                {
+                    MatInterface->Modify();
+                    MatInterface->PreviewMesh.Reset();
+                    bObjModified = true;
+                }
+            }
+        }
+#endif
+
+        if (UMaterialInstanceConstant* MIC = Cast<UMaterialInstanceConstant>(Obj))
+        {
+            TSet<UMaterialInterface*> Seen;
+            UMaterialInterface* Base = MIC;
+            while (IsValid(Base) && Base->IsA<UMaterialInstance>() && !Seen.Contains(Base))
+            {
+                Seen.Add(Base);
+                Base = CastChecked<UMaterialInstance>(Base)->Parent;
+            }
+            if (IsValid(Base) && Base->IsA<UMaterial>() && !Base->HasAnyFlags(RF_NeedLoad | RF_NeedPostLoad)
+                && !HasUnresolvedMaterialFunction(CastChecked<UMaterial>(Base)))
+            {
+                const auto Hidden = FindHiddenTextureOverrides(MIC, CastChecked<UMaterial>(Base));
+                auto CleanParams = [&](auto& Params, EMaterialParameterType Type, const TCHAR* LabelPrefix) {
+                    if (Params.IsEmpty()) return;
+                    TArray<FMaterialParameterInfo> Infos;
+                    TArray<FGuid> Ids;
+                    MIC->GetAllParameterInfoOfType(Type, Infos, Ids);
+                    for (int32 i = Params.Num() - 1; i >= 0; --i)
+                    {
+                        const auto& Info = Params[i].ParameterInfo;
+                        const bool bObsolete = !Infos.Contains(Info);
+                        if (!bObsolete && !Hidden.Contains({Type, Info})) continue;
+                        OutFindings.Add(FString::Printf(TEXT("%s %s (关联 %d, 索引 %d)"),
+                            bObsolete ? LabelPrefix : TEXT("静态开关未启用的隐藏贴图覆盖"), *Info.Name.ToString(), int32(Info.Association), Info.Index));
+                        if (bApply)
+                        {
+                            if (!bObjModified) MIC->Modify();
+                            bObjModified = true;
+                            Params.RemoveAt(i);
+                        }
+                    }
+                };
+
+                CleanParams(MIC->TextureParameterValues, EMaterialParameterType::Texture, TEXT("旧贴图参数覆盖"));
+                CleanParams(MIC->TextureCollectionParameterValues, EMaterialParameterType::TextureCollection, TEXT("旧贴图集参数覆盖"));
+                CleanParams(MIC->RuntimeVirtualTextureParameterValues, EMaterialParameterType::RuntimeVirtualTexture, TEXT("旧 RVT 贴图参数覆盖"));
+                CleanParams(MIC->SparseVolumeTextureParameterValues, EMaterialParameterType::SparseVolumeTexture, TEXT("旧 SVT 贴图参数覆盖"));
+                CleanParams(MIC->FontParameterValues, EMaterialParameterType::Font, TEXT("旧字体参数覆盖"));
+            }
+        }
+
+        const bool bObjIsEditorOnly = Obj->GetClass()->GetName().EndsWith(TEXT("EditorOnlyData"));
+        const bool bIsMaterialInterface = Obj->IsA<UMaterialInterface>();
+        for (TFieldIterator<FProperty> It(Obj->GetClass()); It; ++It)
+        {
+            FProperty* Prop = *It;
+            if (bIsMaterialInterface && Prop->GetFName() == TEXT("PreviewMesh")) continue;
+            for (int32 ArrIdx = 0; ArrIdx < Prop->ArrayDim; ++ArrIdx)
+            {
+                void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(Obj, ArrIdx);
+                InspectOrCleanEditorOnlyProperty(
+                    Prop, ValuePtr, bObjIsEditorOnly, Obj, KnownMissingPackages, bApply, OutFindings, bObjModified);
+            }
+        }
+
+        if (bObjModified)
+        {
+            bOutModified = true;
+            Obj->PostEditChange();
+            if (OutMaterialsToRebuild)
+            {
+                if (UMaterialInstanceConstant* MIC = Cast<UMaterialInstanceConstant>(Obj))
+                {
+                    if (UMaterial* BaseMat = MIC->GetMaterial()) OutMaterialsToRebuild->Add(BaseMat);
+                }
+            }
+        }
+    }
 }
 
 static FJson Query(FJson Request, const FString& Script, const FString& Python)
@@ -263,6 +654,417 @@ static FJson Query(FJson Request, const FString& Script, const FString& Python)
     }
     return Result;
 }
+
+// -----------------------------------------------------------------------------
+// Submit Changelist Preview & Confirmation Dialog
+// -----------------------------------------------------------------------------
+struct FSubmitFileItem
+{
+    FString DepotFile;
+    FString ClientFile;
+    FString DisplayName;
+    FString SubPath;
+    FString Action;
+    FString FileType;
+    FString IssueSummary;
+    EStatusTone Tone = EStatusTone::Ok;
+    bool bInCurrentCheck = false;
+    bool bDirty = false;
+    bool bHasBlockingP4Issue = false;
+};
+using FSubmitFileEntry = TSharedPtr<FSubmitFileItem>;
+using FSubmitWarning = TPair<EStatusTone, FString>;
+
+struct FSubmitDialogResult
+{
+    bool bConfirmed = false;
+    FString Description;
+    bool bReopen = false;
+    bool bRevertUnchanged = false;
+};
+
+static bool IsValidSubmitDescription(const FString& RawDesc)
+{
+    const FString Trimmed = RawDesc.TrimStartAndEnd();
+    if (Trimmed.IsEmpty()) return false;
+    if (Trimmed.Equals(TEXT("<enter description here>"), ESearchCase::IgnoreCase)) return false;
+    if (Trimmed.Equals(TEXT("<saved by Perforce>"), ESearchCase::IgnoreCase)) return false;
+    return true;
+}
+
+class SSubmitDialog : public SCompoundWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SSubmitDialog) {}
+        SLATE_ARGUMENT(FString, Workspace)
+        SLATE_ARGUMENT(FString, TargetCL)
+        SLATE_ARGUMENT(FString, InitialDescription)
+        SLATE_ARGUMENT(TArray<FSubmitFileEntry>, Files)
+        SLATE_ARGUMENT(TArray<FSubmitWarning>, Warnings)
+        SLATE_ARGUMENT(TWeakPtr<SWindow>, HostWindow)
+        SLATE_ARGUMENT(FSubmitDialogResult*, OutResult)
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments& InArgs)
+    {
+        Workspace = InArgs._Workspace;
+        TargetCL = InArgs._TargetCL;
+        CurrentDescription = InArgs._InitialDescription;
+        Files = InArgs._Files;
+        Warnings = InArgs._Warnings;
+        HostWindow = InArgs._HostWindow;
+        OutResult = InArgs._OutResult;
+
+        int32 ExtraCount = 0;
+        for (const FSubmitFileEntry& File : Files)
+        {
+            if (File.IsValid() && !File->bInCurrentCheck) ++ExtraCount;
+        }
+
+        TSharedRef<SVerticalBox> WarningBox = SNew(SVerticalBox);
+        for (int32 i = 0; i < Warnings.Num(); ++i)
+        {
+            const EStatusTone Tone = Warnings[i].Key;
+            const FString& Msg = Warnings[i].Value;
+            WarningBox->AddSlot()
+            .AutoHeight()
+            .Padding(0.0f, i == 0 ? 0.0f : 5.0f, 0.0f, 0.0f)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                [
+                    MakeStatusDot(Tone)
+                ]
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                [
+                    SNew(STextBlock)
+                    .Text(Label(Msg))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.6f))
+                    .ColorAndOpacity(Tone == EStatusTone::Error ? FStyleColors::Error : FStyleColors::Warning)
+                    .AutoWrapText(true)
+                ]
+            ];
+        }
+
+        const FString SubTitle = (ExtraCount > 0)
+            ? FString::Printf(TEXT("%s  ·  共 %d 个待提交文件  ·  含 %d 个非本次检查文件"), *Workspace, Files.Num(), ExtraCount)
+            : FString::Printf(TEXT("%s  ·  共 %d 个待提交文件"), *Workspace, Files.Num());
+
+        ChildSlot
+        [
+            SNew(SBorder)
+            .BorderImage(FAppStyle::GetBrush("Brushes.Panel"))
+            .Padding(FMargin(18.0f, 16.0f, 18.0f, 14.0f))
+            [
+                SNew(SVerticalBox)
+
+                // 1. Header
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
+                [
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(FString::Printf(TEXT("提交变更单 #%s"), *TargetCL)))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12.0f))
+                        .ColorAndOpacity(FStyleColors::ForegroundHover)
+                    ]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 3.0f, 0.0f, 0.0f)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(SubTitle))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                    ]
+                ]
+
+                // 2. Pre-submit Warnings Banner
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                [
+                    SNew(SBorder)
+                    .BorderImage(&Theme().HairlineBanner)
+                    .Padding(FMargin(12.0f, 8.0f))
+                    .Visibility(Warnings.Num() > 0 ? EVisibility::Visible : EVisibility::Collapsed)
+                    [
+                        WarningBox
+                    ]
+                ]
+
+                // 3. Description Editor
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("变更单描述")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                        .ColorAndOpacity(FStyleColors::Foreground)
+                    ]
+                    + SHorizontalBox::Slot().FillWidth(1.0f).HAlign(HAlign_Right).VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.3f))
+                        .Text_Lambda([this] {
+                            return IsValidSubmitDescription(CurrentDescription)
+                                ? Label(TEXT("支持多行，提交前将自动更新描述"))
+                                : Label(TEXT("请填写有效的变更单描述（不可为空或默认占位符）"));
+                        })
+                        .ColorAndOpacity_Lambda([this] {
+                            return IsValidSubmitDescription(CurrentDescription)
+                                ? FSlateColor::UseSubduedForeground()
+                                : FStyleColors::Warning;
+                        })
+                    ]
+                ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 12.0f)
+                [
+                    SNew(SBorder)
+                    .BorderImage(&Theme().SurfaceContainer)
+                    .Padding(4.0f)
+                    [
+                        SNew(SBox)
+                        .HeightOverride(86.0f)
+                        [
+                            SAssignNew(DescBox, SMultiLineEditableTextBox)
+                            .Text(Label(CurrentDescription))
+                            .HintText(Label(TEXT("输入本次提交的变更说明…")))
+                            .AutoWrapText(true)
+                            .OnTextChanged_Lambda([this](const FText& NewText) {
+                                CurrentDescription = NewText.ToString();
+                            })
+                        ]
+                    ]
+                ]
+
+                // 4. Files List Header + Surface
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 5.0f)
+                [
+                    SNew(STextBlock)
+                    .Text(Label(FString::Printf(TEXT("待提交文件列表（%d）"), Files.Num())))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                    .ColorAndOpacity(FStyleColors::Foreground)
+                ]
+                + SVerticalBox::Slot().FillHeight(1.0f).Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                [
+                    SNew(SBorder)
+                    .BorderImage(&Theme().SurfaceContainer)
+                    .Padding(1.0f)
+                    [
+                        SNew(SOverlay)
+                        + SOverlay::Slot()
+                        [
+                            SNew(SListView<FSubmitFileEntry>)
+                            .ListItemsSource(&Files)
+                            .SelectionMode(ESelectionMode::None)
+                            .OnGenerateRow(this, &SSubmitDialog::MakeFileRow)
+                        ]
+                        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+                        [
+                            SNew(STextBlock)
+                            .Text(Label(TEXT("该变更单中没有待提交的文件")))
+                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 9.0f))
+                            .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                            .Visibility(Files.IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed)
+                        ]
+                    ]
+                ]
+
+                // 5. Submit Options
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 4.0f)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 18.0f, 0.0f)
+                    [
+                        SNew(SCheckBox)
+                        .IsChecked_Lambda([this] { return bRevertUnchanged ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                        .OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bRevertUnchanged = (State == ECheckBoxState::Checked); })
+                        .ToolTipText(Label(TEXT("提交前自动还原内容未改动的文件（p4 submit -f revertunchanged）")))
+                        [
+                            SNew(STextBlock)
+                            .Text(Label(TEXT("提交前还原未修改文件")))
+                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.8f))
+                            .ColorAndOpacity(FStyleColors::Foreground)
+                        ]
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(SCheckBox)
+                        .IsChecked_Lambda([this] { return bReopen ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+                        .OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bReopen = (State == ECheckBoxState::Checked); })
+                        .ToolTipText(Label(TEXT("提交成功后自动在 Default 变更单中重新签出这些文件（p4 submit -r）")))
+                        [
+                            SNew(STextBlock)
+                            .Text(Label(TEXT("提交后保持签出")))
+                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.8f))
+                            .ColorAndOpacity(FStyleColors::Foreground)
+                        ]
+                    ]
+                ]
+
+                // 6. Divider + Footer
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 10.0f, 0.0f, 10.0f)
+                [
+                    SNew(SSeparator).Thickness(1.0f)
+                ]
+                + SVerticalBox::Slot().AutoHeight()
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(TEXT("确认后将立即提交至 Perforce 仓库，此操作不可撤销")))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.0f, 0.0f)
+                    [
+                        SNew(SButton)
+                        .ButtonStyle(FAppStyle::Get(), "Button")
+                        .ContentPadding(FMargin(14.0f, 5.0f))
+                        .OnClicked(this, &SSubmitDialog::OnCancel)
+                        [
+                            SNew(STextBlock).Text(Label(TEXT("取消")))
+                        ]
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(SButton)
+                        .ButtonStyle(FAppStyle::Get(), "PrimaryButton")
+                        .ContentPadding(FMargin(16.0f, 5.0f))
+                        .IsEnabled_Lambda([this] {
+                            return Files.Num() > 0 && IsValidSubmitDescription(CurrentDescription);
+                        })
+                        .ToolTipText_Lambda([this] {
+                            if (Files.IsEmpty()) return Label(TEXT("该变更单中没有待提交的文件"));
+                            if (!IsValidSubmitDescription(CurrentDescription)) return Label(TEXT("请先填写有效的变更单描述"));
+                            return Label(FString::Printf(TEXT("执行 p4 submit 提交变更单 #%s"), *TargetCL));
+                        })
+                        .OnClicked(this, &SSubmitDialog::OnConfirm)
+                        [
+                            SNew(STextBlock)
+                            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 9.0f))
+                            .Text(Label(FString::Printf(TEXT("确认提交 #%s (%d)"), *TargetCL, Files.Num())))
+                        ]
+                    ]
+                ]
+            ]
+        ];
+    }
+
+private:
+    FString Workspace;
+    FString TargetCL;
+    FString CurrentDescription;
+    TArray<FSubmitFileEntry> Files;
+    TArray<FSubmitWarning> Warnings;
+    TWeakPtr<SWindow> HostWindow;
+    FSubmitDialogResult* OutResult = nullptr;
+    TSharedPtr<SMultiLineEditableTextBox> DescBox;
+    bool bReopen = false;
+    bool bRevertUnchanged = false;
+
+    TSharedRef<ITableRow> MakeFileRow(FSubmitFileEntry Row, const TSharedRef<STableViewBase>& Owner) const
+    {
+        TSharedRef<SHorizontalBox> TopLine = SNew(SHorizontalBox);
+        TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+        [
+            SNew(STextBlock)
+            .Text(Label(Row->DisplayName))
+            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 8.8f))
+            .ColorAndOpacity(FStyleColors::ForegroundHover)
+            .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+        ];
+        if (!Row->bInCurrentCheck)
+        {
+            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
+            [
+                MakeSubtlePill(TEXT("非本次检查"), TEXT("该文件原本已在变更单中，不属于本次右键检查的依赖图"))
+            ];
+        }
+        if (Row->bDirty)
+        {
+            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
+            [
+                MakeSubtlePill(TEXT("未保存"), TEXT("编辑器内存中存在未保存修改"))
+            ];
+        }
+        if (!Row->IssueSummary.IsEmpty())
+        {
+            TopLine->AddSlot().FillWidth(1.0f).VAlign(VAlign_Center)
+            [
+                SNew(STextBlock)
+                .Text(Label(Row->IssueSummary))
+                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.2f))
+                .ColorAndOpacity(Row->Tone == EStatusTone::Error ? FStyleColors::Error : FStyleColors::Warning)
+                .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+            ];
+        }
+
+        const FString Tip = Row->DepotFile + (Row->ClientFile.IsEmpty() ? FString() : TEXT("\n") + Row->ClientFile);
+
+        return SNew(STableRow<FSubmitFileEntry>, Owner)
+            .Style(FAppStyle::Get(), "TableView.AlternatingRow")
+            .Padding(FMargin(10.0f, 5.0f))
+            [
+                SNew(SHorizontalBox)
+                .ToolTipText(Label(Tip))
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                [
+                    MakeStatusDot(Row->Tone)
+                ]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 10.0f, 0.0f)
+                [
+                    SNew(SBox)
+                    .WidthOverride(74.0f)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(Row->Action))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.6f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                    ]
+                ]
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                [
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()
+                    [
+                        TopLine
+                    ]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 1.5f, 0.0f, 0.0f)
+                    [
+                        SNew(STextBlock)
+                        .Text(Label(Row->SubPath))
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.0f))
+                        .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+                    ]
+                ]
+            ];
+    }
+
+    FReply OnCancel()
+    {
+        if (OutResult) OutResult->bConfirmed = false;
+        if (TSharedPtr<SWindow> Win = HostWindow.Pin()) Win->RequestDestroyWindow();
+        return FReply::Handled();
+    }
+
+    FReply OnConfirm()
+    {
+        if (Files.IsEmpty() || !IsValidSubmitDescription(CurrentDescription)) return FReply::Handled();
+        if (OutResult)
+        {
+            OutResult->bConfirmed = true;
+            OutResult->Description = CurrentDescription;
+            OutResult->bReopen = bReopen;
+            OutResult->bRevertUnchanged = bRevertUnchanged;
+        }
+        if (TSharedPtr<SWindow> Win = HostWindow.Pin()) Win->RequestDestroyWindow();
+        return FReply::Handled();
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Forward Declaration & Minimalist Table Row
@@ -359,6 +1161,42 @@ public:
                             .ButtonStyle(FAppStyle::Get(), "SimpleButton")
                             .ToolTipText(Label(TEXT("关闭提示")))
                             .OnClicked_Lambda([this] { LastError.Reset(); return FReply::Handled(); })
+                            [
+                                SNew(SImage)
+                                .Image(FAppStyle::GetBrush("Icons.X"))
+                                .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                                .ColorAndOpacity(FSlateColor::UseSubduedForeground())
+                            ]
+                        ]
+                    ]
+                ]
+
+                // 3b. Inline Success Strip (collapsed when no success message)
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 10.0f)
+                [
+                    SNew(SBorder)
+                    .BorderImage(&Theme().HairlineBanner)
+                    .Padding(FMargin(12.0f, 7.0f))
+                    .Visibility_Lambda([this] { return LastSuccess.IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
+                    [
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                        [
+                            MakeStatusDot(EStatusTone::Ok)
+                        ]
+                        + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                        [
+                            SNew(STextBlock)
+                            .Text_Lambda([this] { return Label(LastSuccess); })
+                            .ColorAndOpacity(FStyleColors::Foreground)
+                            .AutoWrapText(true)
+                        ]
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.0f, 0.0f, 0.0f, 0.0f)
+                        [
+                            SNew(SButton)
+                            .ButtonStyle(FAppStyle::Get(), "SimpleButton")
+                            .ToolTipText(Label(TEXT("关闭提示")))
+                            .OnClicked_Lambda([this] { LastSuccess.Reset(); return FReply::Handled(); })
                             [
                                 SNew(SImage)
                                 .Image(FAppStyle::GetBrush("Icons.X"))
@@ -522,6 +1360,7 @@ private:
     FString Target;
     FString BusyMessage;
     FString LastError;
+    FString LastSuccess;
     FString SearchQuery;
 
     bool Busy = false;
@@ -1109,11 +1948,15 @@ private:
                     SNew(SButton)
                     .ButtonStyle(FAppStyle::Get(), "SimpleButton")
                     .ContentPadding(FMargin(6.0f, 2.0f))
-                    .Visibility(Row->Dirty ? EVisibility::Visible : EVisibility::Collapsed)
-                    .OnClicked_Lambda([this, Row] { SaveSinglePackage(Row); return FReply::Handled(); })
+                    .Visibility(Row->MissingRef ? EVisibility::Visible : EVisibility::Collapsed)
+                    .ToolTipText(Label(TEXT("检查并清理直接引用此丢失资产的上游文件")))
+                    .OnClicked_Lambda([this, Row] {
+                        CleanStaleReferences(TArray<FName>{ Row->Package });
+                        return FReply::Handled();
+                    })
                     [
                         SNew(STextBlock)
-                        .Text(Label(TEXT("保存")))
+                        .Text(Label(TEXT("清理引用")))
                         .Font(FCoreStyle::GetDefaultFontStyle("Regular", 8.5f))
                         .ColorAndOpacity(FStyleColors::Foreground)
                     ]
@@ -1185,7 +2028,7 @@ private:
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "Button")
                 .ContentPadding(FMargin(11.0f, 5.0f))
-                .OnClicked(this, &SCheck::Refresh)
+                .OnClicked_Lambda([this] { LastSuccess.Reset(); return Refresh(); })
                 [
                     SNew(SHorizontalBox)
                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
@@ -1207,23 +2050,21 @@ private:
                 SNew(SButton)
                 .ButtonStyle(FAppStyle::Get(), "Button")
                 .ContentPadding(FMargin(11.0f, 5.0f))
-                .Visibility_Lambda([this] { return DirtyCount > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
-                .ToolTipText(Label(TEXT("保存依赖链中的所有未保存资源并在完成后刷新")))
-                .OnClicked(this, &SCheck::SaveAllDirty)
+                .IsEnabled_Lambda([this] { return Items.Num() > 0; })
+                .ToolTipText(Label(TEXT("预览并清理旧材质参数、静态开关未启用的隐藏贴图覆盖、失效仅编辑器引用（如 PreviewMesh）及断开的旧引用头")))
+                .OnClicked_Lambda([this] { return CleanStaleReferences(); })
                 [
                     SNew(SHorizontalBox)
                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
                     [
                         SNew(SImage)
-                        .Image(FAppStyle::GetBrush("Icons.Save"))
+                        .Image(FAppStyle::GetBrush("Icons.Delete"))
                         .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
                         .ColorAndOpacity(FSlateColor::UseForeground())
                     ]
                     + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
                     [
-                        SNew(STextBlock).Text_Lambda([this] {
-                            return Label(FString::Printf(TEXT("保存未保存 (%d)"), DirtyCount));
-                        })
+                        SNew(STextBlock).Text(Label(TEXT("清理旧引用")))
                     ]
                 ]
             ]
@@ -1275,7 +2116,7 @@ private:
                 ]
             ]
 
-            // Primary Accent Action (Single System Accent Button)
+            // Primary Accent Action (Move Checked Files)
             + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
             [
                 SNew(SButton)
@@ -1300,6 +2141,46 @@ private:
                         return Label(Cnt > 0 ? FString::Printf(TEXT("添加 / 移入 (%d)"), Cnt) : TEXT("添加 / 移入"));
                     })
                 ]
+            ]
+
+            // Submit Target Changelist Action (Opens Preview & Confirmation Dialog)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.0f, 0.0f, 0.0f, 0.0f)
+            [
+                SNew(SButton)
+                .ButtonStyle(FAppStyle::Get(), "Button")
+                .ContentPadding(FMargin(12.0f, 5.0f))
+                .IsEnabled_Lambda([this] { return !Target.IsEmpty(); })
+                .ToolTipText_Lambda([this] {
+                    if (Target.IsEmpty()) return Label(TEXT("请先选择目标变更单"));
+                    if (IssueCount > 0)
+                    {
+                        return Label(FString::Printf(
+                            TEXT("预览并提交变更单 #%s（当前依赖检查仍有 %d 项需关注，提交前可确认）"),
+                            *Target, IssueCount));
+                    }
+                    return Label(FString::Printf(TEXT("预览并提交变更单 #%s"), *Target));
+                })
+                .OnClicked(this, &SCheck::BeginSubmit)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
+                    [
+                        SNew(SImage)
+                        .Image(FAppStyle::GetBrush("Icons.Check"))
+                        .DesiredSizeOverride(FVector2D(12.0f, 12.0f))
+                        .ColorAndOpacity(FSlateColor::UseForeground())
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(STextBlock)
+                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 9.0f))
+                        .Text_Lambda([this] {
+                            return Label(Target.IsEmpty()
+                                ? TEXT("提交变更单")
+                                : FString::Printf(TEXT("提交 #%s"), *Target));
+                        })
+                    ]
+                ]
             ];
     }
 
@@ -1311,6 +2192,64 @@ private:
         return SNew(SDependencyRow, Owner)
             .Item(Row)
             .OwnerPanel(SharedThis(this));
+    }
+
+    void AddSourceControlSection(FMenuBuilder& MenuBuilder, const FEntry& Row)
+    {
+        if (Busy || Row->MissingRef || !FPaths::FileExists(Row->File)) return;
+
+        ISourceControlModule& SourceControl = ISourceControlModule::Get();
+        ISourceControlProvider& Provider = SourceControl.GetProvider();
+        if (!SourceControl.IsEnabled() || !Provider.IsAvailable() || Provider.GetName() != TEXT("Perforce")) return;
+
+        const FSourceControlStatePtr State = Provider.GetState(Row->File, EStateCacheUsage::Use);
+        if (!State) return;
+
+        // Perforce updates the cached state in place, so the open menu can enable actions as soon as it arrives.
+        if (State->IsUnknown())
+        {
+            Provider.Execute(ISourceControlOperation::Create<FUpdateStatus>(), State->GetFilename(), EConcurrency::Asynchronous);
+        }
+
+        MenuBuilder.BeginSection("SourceControl", Label(TEXT("版本控制")));
+        if (Provider.UsesCheckout())
+        {
+            MenuBuilder.AddMenuEntry(
+                Label(TEXT("签出")),
+                Label(TEXT("从版本控制签出此资源")),
+                FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.CheckOut"),
+                FUIAction(FExecuteAction::CreateSPLambda(this, [this, Row] {
+                    FScopedSlowTask Task(0, Label(TEXT("正在签出资源…")));
+                    Task.MakeDialogDelayed(0.25f);
+                    FEditorFileUtils::CheckoutPackages({ Row->Package.ToString() });
+                    Refresh();
+                }), FCanExecuteAction::CreateLambda([State] { return State->CanCheckout(); })));
+        }
+
+        const FCanExecuteAction HasHistory = FCanExecuteAction::CreateLambda([State] {
+            return !State->IsUnknown() && !State->IsLocal();
+        });
+        MenuBuilder.AddMenuEntry(
+            Label(TEXT("历史记录")),
+            Label(TEXT("查看此资源的版本历史记录")),
+            FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.History"),
+            FUIAction(FExecuteAction::CreateLambda([Row] {
+                FSourceControlWindows::DisplayRevisionHistory({ Row->File });
+            }), HasHistory));
+        if (Provider.AllowsDiffAgainstDepot() && Row->Asset.IsValid())
+        {
+            MenuBuilder.AddMenuEntry(
+                Label(TEXT("与仓库对比")),
+                Label(TEXT("对比本地资源与仓库中的最新版本")),
+                FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Diff"),
+                FUIAction(FExecuteAction::CreateLambda([Row] {
+                    if (UObject* Object = Row->Asset.GetAsset())
+                    {
+                        IAssetTools::Get().DiffAgainstDepot(Object, Row->Asset.PackageName.ToString(), Row->Asset.AssetName.ToString());
+                    }
+                }), HasHistory));
+        }
+        MenuBuilder.EndSection();
     }
 
     TSharedPtr<SWidget> BuildContextMenu()
@@ -1370,12 +2309,32 @@ private:
                 FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Save"),
                 FUIAction(FExecuteAction::CreateLambda([this, Row] { SaveSinglePackage(Row); })));
         }
+        else if (!Row->MissingRef && !Row->Redirect && FPaths::FileExists(Row->File))
+        {
+            MenuBuilder.AddMenuEntry(
+                Label(TEXT("重新保存此资源 (Re-save)")),
+                Label(TEXT("加载并重新保存此资源以刷新引用头")),
+                FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Save"),
+                FUIAction(FExecuteAction::CreateLambda([this, Row] { ResaveSinglePackage(Row); })));
+        }
+        if (Row->MissingRef)
+        {
+            MenuBuilder.AddMenuEntry(
+                Label(TEXT("清理此失效引用（修复上游资产）")),
+                Label(TEXT("清理直接引用此丢失资产的上游文件中的失效引用并重存")),
+                FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Delete"),
+                FUIAction(FExecuteAction::CreateLambda([this, Row] {
+                    CleanStaleReferences(TArray<FName>{ Row->Package });
+                })));
+        }
         MenuBuilder.AddMenuEntry(
             Label(TEXT("在资源管理器中显示")),
             FText::GetEmpty(),
             FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.FolderOpen"),
             FUIAction(FExecuteAction::CreateLambda([Row] { FPlatformProcess::ExploreFolder(*Row->File); })));
         MenuBuilder.EndSection();
+
+        AddSourceControlSection(MenuBuilder, Row);
 
         MenuBuilder.BeginSection("Copy", Label(TEXT("复制")));
         MenuBuilder.AddMenuEntry(
@@ -1468,6 +2427,7 @@ private:
         Row->BlockReason.Reset();
         Row->StatusTone = EStatusTone::Ok;
         Row->SeverityRank = 4;
+        Row->MissingRef = false;
 
         const FString Cl = Row->State->GetStringField(TEXT("cl"));
         const FString Op = Row->State->GetStringField(TEXT("op"));
@@ -1494,10 +2454,15 @@ private:
             for (const FString& Part : Parts)
             {
                 Labels.Add(Part);
-                if (Part == TEXT("未入库") || Part == TEXT("未校验摘要"))
+                if (Part == TEXT("引用丢失"))
+                {
+                    Row->MissingRef = true;
+                }
+                if (Part == TEXT("未入库") || Part == TEXT("未校验摘要")
+                    || (Part == TEXT("引用丢失") && Row->EditorOnly))
                 {
                     if (Row->StatusTone != EStatusTone::Error) Row->StatusTone = EStatusTone::Attention;
-                    Row->SeverityRank = FMath::Min(Row->SeverityRank, 3);
+                    Row->SeverityRank = FMath::Min(Row->SeverityRank, Row->EditorOnly ? 2 : 3);
                 }
                 else
                 {
@@ -1546,7 +2511,16 @@ private:
             }
             else if (!P4Issue.IsEmpty() && Op.IsEmpty())
             {
-                Row->BlockReason = TEXT("存在阻塞状态（") + P4Issue + TEXT("），无法自动移入");
+                if (Row->MissingRef)
+                {
+                    Row->BlockReason = Row->EditorOnly
+                        ? TEXT("仅编辑器引用已丢失，可点击「清理旧引用」或右键清理上游资产")
+                        : TEXT("引用目标不存在，可点击「清理旧引用」检查并重存上游资产");
+                }
+                else
+                {
+                    Row->BlockReason = TEXT("存在阻塞状态（") + P4Issue + TEXT("），无法自动移入");
+                }
             }
             else if (Op.IsEmpty())
             {
@@ -1775,20 +2749,209 @@ private:
         return FReply::Handled();
     }
 
-    FReply SaveAllDirty()
+    void ResaveSinglePackage(const FEntry& Row)
     {
-        TArray<UPackage*> DirtyPackages;
+        if (!Row || Row->MissingRef || Row->Redirect) return;
+        UPackage* Pkg = LoadPackage(nullptr, *Row->Package.ToString(), LOAD_None);
+        if (!Pkg)
+        {
+            FMessageDialog::Open(EAppMsgType::Ok, Label(TEXT("无法加载资源：") + Row->Package.ToString()));
+            return;
+        }
+        Pkg->MarkPackageDirty();
+        TArray<UPackage*> ToSave{ Pkg };
+        FEditorFileUtils::PromptForCheckoutAndSave(ToSave, /*bCheckDirty=*/true, /*bPromptToSave=*/true);
+        Refresh();
+    }
+
+    FReply CleanStaleReferences(const TArray<FName>& SpecificMissingPackages = TArray<FName>())
+    {
+        if (Registry().IsLoadingAssets())
+        {
+            FMessageDialog::Open(EAppMsgType::Ok, Label(TEXT("资源注册表正在扫描，请稍后再试。")));
+            return FReply::Handled();
+        }
+
+        TMap<FName, FEntry> ItemByPkg;
+        TSet<FName> KnownMissingPackages;
         for (const FEntry& Row : Items)
         {
-            if (!Row->Dirty) continue;
-            if (UPackage* Pkg = FindPackage(nullptr, *Row->Package.ToString()))
+            if (!Row.IsValid()) continue;
+            ItemByPkg.Add(Row->Package, Row);
+            if (Row->MissingRef && !FPaths::FileExists(Row->File)
+                && !FPackageName::DoesPackageExist(Row->Package.ToString())
+                && !FindPackage(nullptr, *Row->Package.ToString()))
+                KnownMissingPackages.Add(Row->Package);
+        }
+
+        TSet<FName> CandidatePackages;
+        TMap<FName, TArray<FName>> CandidateDirectMissing;
+
+        auto AddDirectReferencers = [&](FName MissingPkg) {
+            if (!KnownMissingPackages.Contains(MissingPkg)) return;
+            if (const FEntry* MissingRow = ItemByPkg.Find(MissingPkg))
             {
-                if (Pkg->IsDirty()) DirtyPackages.AddUnique(Pkg);
+                for (FName RefPkg : (*MissingRow)->DirectReferencers)
+                {
+                    CandidatePackages.Add(RefPkg);
+                    CandidateDirectMissing.FindOrAdd(RefPkg).AddUnique(MissingPkg);
+                }
+            }
+        };
+
+        if (!SpecificMissingPackages.IsEmpty())
+        {
+            for (FName MissingPkg : SpecificMissingPackages) AddDirectReferencers(MissingPkg);
+        }
+        else
+        {
+            for (const FEntry& Row : Items)
+            {
+                if (!Row.IsValid() || Row->MissingRef || Row->Redirect || !FPaths::FileExists(Row->File)) continue;
+                const FString Action = Row->State.IsValid() ? Row->State->GetStringField(TEXT("action")) : FString();
+                const FString Op = Row->State.IsValid() ? Row->State->GetStringField(TEXT("op")) : FString();
+                if (Row->IsRoot || Row->Dirty || !Action.IsEmpty() || Op == TEXT("add"))
+                {
+                    CandidatePackages.Add(Row->Package);
+                }
+            }
+            for (FName MissingPkg : KnownMissingPackages) AddDirectReferencers(MissingPkg);
+        }
+
+        struct FCleanCandidate
+        {
+            FName PackageName;
+            FString AssetName;
+            TStrongObjectPtr<UPackage> Package;
+            TArray<FString> Findings;
+            bool bResaveOnly = false;
+        };
+
+        TArray<FCleanCandidate> Plans;
+        int32 InspectedCount = 0;
+        int32 SkippedByOtherCount = 0;
+
+        for (FName PkgName : CandidatePackages)
+        {
+            const FEntry* RowPtr = ItemByPkg.Find(PkgName);
+            if (!RowPtr || !RowPtr->IsValid()) continue;
+            const FEntry& Row = *RowPtr;
+            if (!Row->State.IsValid() || Row->MissingRef || Row->Redirect || !FPaths::FileExists(Row->File)) continue;
+
+            const FString P4Issue = Row->State->GetStringField(TEXT("issue"));
+            if (P4Issue.Contains(TEXT("他人签出")) || P4Issue.Contains(TEXT("其他用户")))
+            {
+                ++SkippedByOtherCount;
+                continue;
+            }
+
+            ++InspectedCount;
+            UPackage* Pkg = LoadPackage(nullptr, *PkgName.ToString(), LOAD_None);
+            if (!Pkg) continue;
+
+            TArray<FString> Findings;
+            bool bDummyModified = false;
+            InspectOrCleanPackage(Pkg, KnownMissingPackages, /*bApply=*/false, Findings, bDummyModified);
+
+            const TArray<FName>* DirectMissing = CandidateDirectMissing.Find(PkgName);
+            const bool bHasDirectMissing = (DirectMissing && !DirectMissing->IsEmpty());
+            const bool bResaveOnly = bHasDirectMissing && Findings.IsEmpty();
+            if (bResaveOnly)
+            {
+                TArray<FString> ShortNames;
+                for (FName M : *DirectMissing) ShortNames.Add(M.ToString());
+                Findings.Add(TEXT("尝试重存刷新引用头（可能仍需手动修复） → ") + FString::Join(ShortNames, TEXT(", ")));
+            }
+
+            if (!Findings.IsEmpty())
+            {
+                FCleanCandidate Plan;
+                Plan.PackageName = PkgName;
+                Plan.AssetName = Row->AssetName;
+                Plan.Package.Reset(Pkg);
+                Plan.Findings = MoveTemp(Findings);
+                Plan.bResaveOnly = bResaveOnly;
+                Plans.Add(MoveTemp(Plan));
             }
         }
-        if (DirtyPackages.Num() > 0)
+
+        if (Plans.IsEmpty())
         {
-            FEditorFileUtils::PromptForCheckoutAndSave(DirtyPackages, /*bCheckDirty=*/true, /*bPromptToSave=*/true);
+            FString Msg = FString::Printf(TEXT("已检查 %d 个待提交及相关资产，未发现需要清理的旧材质参数、隐藏贴图覆盖或失效仅编辑器引用。"), InspectedCount);
+            if (SkippedByOtherCount > 0)
+            {
+                Msg += FString::Printf(TEXT("\n（已跳过 %d 个被他人签出的资产）"), SkippedByOtherCount);
+            }
+            FMessageDialog::Open(EAppMsgType::Ok, Label(Msg));
+            return FReply::Handled();
+        }
+
+        Plans.Sort([](const FCleanCandidate& A, const FCleanCandidate& B) {
+            return A.AssetName.Compare(B.AssetName, ESearchCase::IgnoreCase) < 0;
+        });
+
+        FString Preview;
+        int32 TotalFindings = 0;
+        for (int32 i = 0; i < Plans.Num(); ++i)
+        {
+            TotalFindings += Plans[i].Findings.Num();
+            Preview += TEXT("\n• ") + Plans[i].PackageName.ToString();
+            if (Plans[i].Package->IsDirty()) Preview += TEXT(" [将一并保存已有改动]");
+            for (const FString& Finding : Plans[i].Findings)
+                Preview += TEXT("\n    - ") + Finding;
+        }
+        if (SkippedByOtherCount > 0)
+        {
+            Preview += FString::Printf(TEXT("\n\n（已自动跳过 %d 个被他人签出的资产）"), SkippedByOtherCount);
+        }
+
+        const FString Prompt = FString::Printf(
+            TEXT("共 %d 个资产，%d 项清理或重存操作：\n%s\n\n确认后将修改内存并提示签出保存，取消保存不会撤销修改。继续吗？"),
+            Plans.Num(), TotalFindings, *Preview);
+
+        if (FMessageDialog::Open(EAppMsgType::YesNo, Label(Prompt)) != EAppReturnType::Yes)
+        {
+            return FReply::Handled();
+        }
+
+        TArray<UPackage*> PackagesToSave;
+        TSet<UMaterial*> MaterialsToRebuild;
+        int32 CleanedFindings = 0;
+        for (FCleanCandidate& Plan : Plans)
+        {
+            if (!Plan.Package.IsValid()) continue;
+            TArray<FString> AppliedFindings;
+            bool bModified = false;
+            if (!Plan.bResaveOnly)
+            {
+                InspectOrCleanPackage(Plan.Package.Get(), KnownMissingPackages, /*bApply=*/true, AppliedFindings, bModified, &MaterialsToRebuild);
+            }
+            else
+            {
+                Plan.Package->MarkPackageDirty();
+            }
+            if (bModified || Plan.bResaveOnly)
+            {
+                PackagesToSave.AddUnique(Plan.Package.Get());
+                CleanedFindings += FMath::Max(AppliedFindings.Num(), 1);
+            }
+        }
+        for (UMaterial* BaseMat : MaterialsToRebuild)
+        {
+            UMaterialEditingLibrary::RebuildMaterialInstanceEditors(BaseMat);
+        }
+
+        if (!PackagesToSave.IsEmpty())
+        {
+            FEditorFileUtils::PromptForCheckoutAndSave(PackagesToSave, true, true);
+            TArray<FString> SavedFiles;
+            for (UPackage* Package : PackagesToSave)
+            {
+                if (!Package->IsDirty()) SavedFiles.Add(ItemByPkg.FindChecked(Package->GetFName())->File);
+            }
+            if (!SavedFiles.IsEmpty()) Registry().ScanModifiedAssetFiles(SavedFiles);
+            LastSuccess = FString::Printf(TEXT("清理或重存 %d 项，已保存 %d/%d 个资产，跳过他人签出 %d 个"),
+                CleanedFindings, SavedFiles.Num(), PackagesToSave.Num(), SkippedByOtherCount);
             Refresh();
         }
         return FReply::Handled();
@@ -1895,6 +3058,308 @@ private:
         Refresh();
         return FReply::Handled();
     }
+
+    static FString NormalizePathKey(const FString& InPath)
+    {
+        FString Out = FPaths::ConvertRelativePathToFull(InPath);
+        FPaths::MakeStandardFilename(Out);
+        Out.ToLowerInline();
+        return Out;
+    }
+
+    FReply BeginSubmit()
+    {
+        if (Target.IsEmpty())
+        {
+            FMessageDialog::Open(EAppMsgType::Ok, Label(TEXT("请先选择要提交的目标变更单。")));
+            return FReply::Handled();
+        }
+
+        FJson Request = MakeShared<FJsonObject>();
+        Request->SetStringField(TEXT("action"), TEXT("inspect_submit"));
+        Request->SetStringField(TEXT("project"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
+        Request->SetStringField(TEXT("target"), Target);
+
+        Busy = true;
+        LastError.Reset();
+        LastSuccess.Reset();
+        BusyMessage = FString::Printf(TEXT("正在读取变更单 #%s 的待提交文件…"), *Target);
+
+        const FString Script = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(TEXT("P4DependencyCheck"))->GetBaseDir() / TEXT("Resources/check.py"));
+        const FString Python = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() / TEXT("Binaries/ThirdParty/Python3/Win64/python.exe"));
+
+        TWeakPtr<SCheck> Weak = SharedThis(this);
+        Async(EAsyncExecution::ThreadPool, [Weak, Script, Python, Request]()
+        {
+            FJson Result = Query(Request, Script, Python);
+            AsyncTask(ENamedThreads::GameThread, [Weak, Result]()
+            {
+                if (auto Panel = Weak.Pin()) Panel->OnInspectSubmitCompleted(Result);
+            });
+        });
+        return FReply::Handled();
+    }
+
+    void OnInspectSubmitCompleted(FJson Result)
+    {
+        Busy = false;
+        if (Result->HasField(TEXT("error")))
+        {
+            LastError = Result->GetStringField(TEXT("error"));
+            FMessageDialog::Open(EAppMsgType::Ok, Label(LastError));
+            return;
+        }
+
+        const FString TargetCL = Result->GetStringField(TEXT("target"));
+        const FString InitialDesc = Result->GetStringField(TEXT("description"));
+        const FString Ws = Result->GetStringField(TEXT("workspace"));
+
+        TMap<FString, FEntry> CheckedFilesMap;
+        for (const FEntry& Row : Items)
+        {
+            if (Row.IsValid() && !Row->File.IsEmpty())
+            {
+                CheckedFilesMap.Add(NormalizePathKey(Row->File), Row);
+            }
+        }
+
+        TArray<FSubmitFileEntry> SubmitFiles;
+        TArray<FString> ExpectedDepotFiles;
+        TArray<FString> LocalClientFiles;
+        int32 BlockingP4Count = 0;
+        int32 DirtyInCLCount = 0;
+        int32 ExtraFileCount = 0;
+
+        const TArray<TSharedPtr<FJsonValue>>* FilesArr = nullptr;
+        if (Result->TryGetArrayField(TEXT("files"), FilesArr) && FilesArr)
+        {
+            for (const TSharedPtr<FJsonValue>& Val : *FilesArr)
+            {
+                const FJson Obj = Val.IsValid() ? Val->AsObject() : nullptr;
+                if (!Obj.IsValid()) continue;
+
+                FSubmitFileEntry Entry = MakeShared<FSubmitFileItem>();
+                Entry->DepotFile = Obj->GetStringField(TEXT("depotFile"));
+                Entry->ClientFile = Obj->GetStringField(TEXT("clientFile"));
+                Entry->Action = Obj->GetStringField(TEXT("action"));
+                Entry->FileType = Obj->GetStringField(TEXT("type"));
+
+                ExpectedDepotFiles.Add(Entry->DepotFile);
+                if (!Entry->ClientFile.IsEmpty()) LocalClientFiles.Add(Entry->ClientFile);
+
+                const FEntry* Matched = Entry->ClientFile.IsEmpty()
+                    ? nullptr
+                    : CheckedFilesMap.Find(NormalizePathKey(Entry->ClientFile));
+
+                if (Matched && Matched->IsValid())
+                {
+                    Entry->bInCurrentCheck = true;
+                    Entry->DisplayName = (*Matched)->AssetName;
+                    Entry->SubPath = (*Matched)->Package.ToString();
+                    if (UPackage* Pkg = FindPackage(nullptr, *(*Matched)->Package.ToString()))
+                    {
+                        Entry->bDirty = Pkg->IsDirty();
+                    }
+                }
+                else
+                {
+                    ++ExtraFileCount;
+                    FString LongPackageName;
+                    if (!Entry->ClientFile.IsEmpty()
+                        && FPackageName::TryConvertFilenameToLongPackageName(Entry->ClientFile, LongPackageName))
+                    {
+                        Entry->DisplayName = FPackageName::GetShortName(LongPackageName);
+                        Entry->SubPath = LongPackageName;
+                        if (UPackage* Pkg = FindPackage(nullptr, *LongPackageName))
+                        {
+                            Entry->bDirty = Pkg->IsDirty();
+                        }
+                    }
+                    else
+                    {
+                        Entry->DisplayName = FPaths::GetCleanFilename(Entry->DepotFile);
+                        Entry->SubPath = Entry->DepotFile;
+                    }
+                }
+
+                TArray<FString> FileIssues;
+                const bool bUnresolved = Obj->GetBoolField(TEXT("unresolved"));
+                const FString OtherLock = Obj->GetStringField(TEXT("otherLock"));
+                const bool bOutOfDate = Obj->GetBoolField(TEXT("outOfDate"));
+                const bool bMissingLocal = Obj->GetBoolField(TEXT("missingLocal"));
+
+                if (bUnresolved) FileIssues.Add(TEXT("需解决冲突"));
+                if (!OtherLock.IsEmpty()) FileIssues.Add(TEXT("他人锁定 ") + OtherLock);
+                if (bOutOfDate) FileIssues.Add(TEXT("版本落后"));
+                if (bMissingLocal) FileIssues.Add(TEXT("本地缺失"));
+
+                if (!FileIssues.IsEmpty())
+                {
+                    Entry->bHasBlockingP4Issue = true;
+                    Entry->Tone = EStatusTone::Error;
+                    Entry->IssueSummary = FString::Join(FileIssues, TEXT(" · "));
+                    ++BlockingP4Count;
+                }
+                else if (Entry->bDirty)
+                {
+                    Entry->Tone = EStatusTone::Attention;
+                }
+                else if (!Entry->bInCurrentCheck)
+                {
+                    Entry->Tone = EStatusTone::Attention;
+                }
+
+                if (Entry->bDirty) ++DirtyInCLCount;
+                SubmitFiles.Add(Entry);
+            }
+        }
+
+        TArray<TPair<EStatusTone, FString>> Warnings;
+        if (SubmitFiles.IsEmpty())
+        {
+            Warnings.Add(TPair<EStatusTone, FString>(EStatusTone::Error,
+                FString::Printf(TEXT("变更单 #%s 中没有待提交的文件，请先将文件加入该变更单。"), *TargetCL)));
+        }
+        if (BlockingP4Count > 0)
+        {
+            Warnings.Add(TPair<EStatusTone, FString>(EStatusTone::Error,
+                FString::Printf(TEXT("变更单内有 %d 个文件存在冲突、他人锁定、版本落后或本地缺失，P4 提交将会失败。"), BlockingP4Count)));
+        }
+        if (DirtyInCLCount > 0)
+        {
+            Warnings.Add(TPair<EStatusTone, FString>(EStatusTone::Attention,
+                FString::Printf(TEXT("变更单内有 %d 个资源在 UE 编辑器中尚未保存，提交将仅上传磁盘上的旧版本，建议取消并先保存。"), DirtyInCLCount)));
+        }
+        if (IssueCount > 0)
+        {
+            TArray<FString> DetailParts;
+            if (DirtyCount > 0) DetailParts.Add(FString::Printf(TEXT("未保存 %d"), DirtyCount));
+            if (MovableCount > 0) DetailParts.Add(FString::Printf(TEXT("未移入 %d"), MovableCount));
+            if (RedirectCount > 0) DetailParts.Add(FString::Printf(TEXT("重定向器 %d"), RedirectCount));
+            const FString DetailSuffix = DetailParts.IsEmpty()
+                ? FString()
+                : (TEXT("（") + FString::Join(DetailParts, TEXT(" · ")) + TEXT("）"));
+            Warnings.Add(TPair<EStatusTone, FString>(EStatusTone::Attention,
+                FString::Printf(TEXT("当前依赖检查仍有 %d 项需关注%s，提交前请确认是否需要一并处理。"), IssueCount, *DetailSuffix)));
+        }
+        if (ExtraFileCount > 0)
+        {
+            Warnings.Add(TPair<EStatusTone, FString>(EStatusTone::Attention,
+                FString::Printf(TEXT("该变更单还包含 %d 个不在本次依赖检查范围内的文件，提交时将一并提交。"), ExtraFileCount)));
+        }
+
+        FSubmitDialogResult DialogResult;
+        TSharedRef<SWindow> SubmitWindow = SNew(SWindow)
+            .Title(Label(FString::Printf(TEXT("提交变更单 #%s"), *TargetCL)))
+            .ClientSize(FVector2D(760.0f, 560.0f))
+            .MinWidth(600.0f)
+            .MinHeight(440.0f)
+            .SupportsMaximize(false)
+            .SupportsMinimize(false)
+            .SizingRule(ESizingRule::UserSized);
+
+        SubmitWindow->SetContent(
+            SNew(SSubmitDialog)
+            .Workspace(Ws.IsEmpty() ? Workspace : Ws)
+            .TargetCL(TargetCL)
+            .InitialDescription(InitialDesc)
+            .Files(SubmitFiles)
+            .Warnings(Warnings)
+            .HostWindow(SubmitWindow)
+            .OutResult(&DialogResult)
+        );
+
+        TSharedPtr<SWindow> ParentWindow = FSlateApplication::Get().FindBestParentWindowForDialogs(AsShared());
+        FSlateApplication::Get().AddModalWindow(SubmitWindow, ParentWindow);
+
+        if (!DialogResult.bConfirmed) return;
+
+        ExecuteSubmit(TargetCL, DialogResult, ExpectedDepotFiles, LocalClientFiles);
+    }
+
+    void ExecuteSubmit(
+        const FString& TargetCL,
+        const FSubmitDialogResult& DialogResult,
+        const TArray<FString>& ExpectedDepotFiles,
+        const TArray<FString>& LocalClientFiles)
+    {
+        FJson Request = MakeShared<FJsonObject>();
+        Request->SetStringField(TEXT("action"), TEXT("submit"));
+        Request->SetStringField(TEXT("project"), FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()));
+        Request->SetStringField(TEXT("target"), TargetCL);
+        Request->SetStringField(TEXT("description"), DialogResult.Description);
+        Request->SetBoolField(TEXT("reopen"), DialogResult.bReopen);
+        Request->SetBoolField(TEXT("revert_unchanged"), DialogResult.bRevertUnchanged);
+
+        TArray<TSharedPtr<FJsonValue>> ExpectedArr;
+        for (const FString& DepotPath : ExpectedDepotFiles)
+        {
+            ExpectedArr.Add(MakeShared<FJsonValueString>(DepotPath));
+        }
+        Request->SetArrayField(TEXT("expected_files"), ExpectedArr);
+
+        Busy = true;
+        LastError.Reset();
+        LastSuccess.Reset();
+        BusyMessage = FString::Printf(TEXT("正在提交变更单 #%s（%d 个文件）…"), *TargetCL, ExpectedDepotFiles.Num());
+
+        const FString Script = FPaths::ConvertRelativePathToFull(IPluginManager::Get().FindPlugin(TEXT("P4DependencyCheck"))->GetBaseDir() / TEXT("Resources/check.py"));
+        const FString Python = FPaths::ConvertRelativePathToFull(FPaths::EngineDir() / TEXT("Binaries/ThirdParty/Python3/Win64/python.exe"));
+
+        TWeakPtr<SCheck> Weak = SharedThis(this);
+        Async(EAsyncExecution::ThreadPool, [Weak, Script, Python, Request, LocalClientFiles]()
+        {
+            FJson Result = Query(Request, Script, Python);
+            AsyncTask(ENamedThreads::GameThread, [Weak, Result, LocalClientFiles]()
+            {
+                if (auto Panel = Weak.Pin()) Panel->OnSubmitCompleted(Result, LocalClientFiles);
+            });
+        });
+    }
+
+    void OnSubmitCompleted(FJson Result, TArray<FString> LocalClientFiles)
+    {
+        Busy = false;
+        if (Result->HasField(TEXT("error")))
+        {
+            LastError = Result->GetStringField(TEXT("error"));
+            FMessageDialog::Open(EAppMsgType::Ok, Label(TEXT("提交变更单失败：\n\n") + LastError));
+            Refresh();
+            return;
+        }
+
+        const FString OrigCL = Result->GetStringField(TEXT("originalChange"));
+        const FString SubmittedCL = Result->GetStringField(TEXT("submittedChange"));
+        const int32 FileCount = static_cast<int32>(Result->GetNumberField(TEXT("fileCount")));
+        const bool bReopened = Result->GetBoolField(TEXT("reopen"));
+
+        if (!SubmittedCL.IsEmpty() && SubmittedCL != OrigCL)
+        {
+            LastSuccess = FString::Printf(TEXT("已成功提交变更单 #%s（提交号 #%s，共 %d 个文件）"), *OrigCL, *SubmittedCL, FileCount);
+        }
+        else
+        {
+            LastSuccess = FString::Printf(TEXT("已成功提交变更单 #%s（共 %d 个文件）"), *SubmittedCL, FileCount);
+        }
+        if (bReopened)
+        {
+            LastSuccess += TEXT("  ·  已在 Default 重新签出");
+        }
+
+        if (!LocalClientFiles.IsEmpty() && ISourceControlModule::Get().IsEnabled())
+        {
+            ISourceControlProvider& Provider = ISourceControlModule::Get().GetProvider();
+            if (Provider.IsAvailable())
+            {
+                TSharedRef<FUpdateStatus, ESPMode::ThreadSafe> UpdateOp = ISourceControlOperation::Create<FUpdateStatus>();
+                UpdateOp->SetUpdateHistory(false);
+                Provider.Execute(UpdateOp, LocalClientFiles, EConcurrency::Asynchronous);
+            }
+        }
+
+        Target.Reset();
+        Refresh();
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -1978,6 +3443,13 @@ TSharedRef<SWidget> SDependencyRow::GenerateWidgetForColumn(const FName& ColumnN
             TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
             [
                 MakeSubtlePill(TEXT("选中"), TEXT("初始选中的根资源"))
+            ];
+        }
+        if (Item->EditorOnly)
+        {
+            TopLine->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 5.0f, 0.0f)
+            [
+                MakeSubtlePill(TEXT("仅编辑器"), TEXT("仅编辑器依赖（如预览模型等），游戏运行与打包不需要"))
             ];
         }
         if (!Item->AssetClass.IsEmpty())

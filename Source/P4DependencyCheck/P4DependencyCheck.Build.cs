@@ -8,7 +8,8 @@ public class P4DependencyCheck : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[] {
             "Core", "CoreUObject", "Engine", "UnrealEd", "Slate", "SlateCore",
             "ToolMenus", "AssetRegistry", "AssetTools", "Projects", "Json",
-            "ContentBrowser", "SourceControl", "InputCore", "ApplicationCore"
+            "ContentBrowser", "SourceControl", "SourceControlWindows", "InputCore", "ApplicationCore",
+            "MaterialEditor"
         });
     }
 }
